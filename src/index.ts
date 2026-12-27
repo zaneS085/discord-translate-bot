@@ -10,6 +10,8 @@ import {
   translateReply,
   resolveLlmConfig,
   resolveLangConfig,
+  type LlmConfig,
+  type RouteDecision,
 } from "./translate";
 
 import {
@@ -19,15 +21,25 @@ import {
   type HistoryConfig,
 } from "./discord";
 import { selectedContext, protectText, redactReferences, type Message } from "./context";
-import { decide } from "./decision";
+import {
+  classifyDifficulty,
+  decide,
+  needsDifficultyRouting,
+  type DifficultyInput,
+} from "./decision";
 import { bounded, remaining } from "./runtime";
 import { cleanup, readReply, saveReply, reserveTranslation, type Storage } from "./storage";
 
 export interface Env extends Storage, HistoryConfig {
   DISCORD_PUBLIC_KEY: string;
-  LLM_API_KEY: string;
+  GEMINI_API_KEY?: string;
+  LLM_API_KEY?: string;
   LLM_BASE_URL?: string;
   LLM_MODEL?: string;
+  LLM_FAST_MODEL?: string;
+  LLM_HARD_MODEL?: string;
+  LLM_SHORT_MAX_CHARS?: string;
+  DECISION_HARD_THRESHOLD?: string;
   PRIMARY_LANG?: string;
   SECONDARY_LANG?: string;
   USER_LIMIT: RateLimit;
@@ -184,34 +196,68 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
 
   const cfg = { ...resolveLlmConfig(env), deadline: end - 4000 };
   const { text, restore } = protectText(job.text);
-  if (job.kind === "draft") return { content: restore(await translateTo(text, job.lang, cfg)) };
+  if (job.kind === "draft") {
+    const route = await routeDifficulty(
+      { text, direction: `Translate current.text into ${job.lang}.` },
+      cfg,
+    );
+    return { content: restore(await translateTo(text, job.lang, cfg, route)) };
+  }
   if (job.kind === "reply") {
+    const safeContext = redactReferences(job.context);
+    const route = await routeDifficulty(
+      {
+        text,
+        context: safeContext,
+        direction: job.lang
+          ? `Translate the user's reply current.text into ${job.lang}.`
+          : "Translate the user's reply current.text into the same language as context.",
+      },
+      cfg,
+    );
     return {
-      content: restore(await translateReply(text, redactReferences(job.context), job.lang, cfg)),
+      content: restore(await translateReply(text, safeContext, job.lang, cfg, route)),
     };
   }
 
   const langs = resolveLangConfig(env);
   let context: ReturnType<typeof selectedContext> | undefined;
+  let route: RouteDecision = { hard: false };
+  let decisionAttempted = false;
   let stage = "history";
   try {
     const conversation = await collectHistory(i, env, job.message, text, AbortSignal.timeout(1500));
     if (conversation?.candidates.length) {
       stage = "decision";
-      const chosen = await decide(conversation, langs, cfg, AbortSignal.timeout(1500));
-      context = selectedContext(conversation.current, chosen);
+      decisionAttempted = true;
+      const outcome = await decide(conversation, langs, cfg, AbortSignal.timeout(1500));
+      route = { hard: outcome.hard, hardScore: outcome.hardScore };
+      context = selectedContext(conversation.current, outcome.evidence);
       console.log({
         stage,
         candidates: conversation.candidates.length,
-        kept: chosen.length,
+        kept: outcome.evidence.length,
         candidateChars: conversation.candidates.reduce((n, c) => n + Array.from(c.text).length, 0),
-        keptChars: chosen.reduce((n, c) => n + Array.from(c.text).length, 0),
+        keptChars: outcome.evidence.reduce((n, c) => n + Array.from(c.text).length, 0),
+        ...(needsDifficultyRouting(cfg) && {
+          tier: route.hard ? "hard" : "standard",
+          ...(route.hardScore !== undefined && { hardScore: route.hardScore }),
+        }),
       });
     }
   } catch {
     console.warn({ stage, fallback: "text-only" });
   }
-  const content = restore(await translateAuto(text, langs, cfg, context));
+  if (!decisionAttempted) {
+    route = await routeDifficulty(
+      {
+        text,
+        direction: `If current.text is in ${langs.primary}, translate into ${langs.secondary}, otherwise into ${langs.primary}.`,
+      },
+      cfg,
+    );
+  }
+  const content = restore(await translateAuto(text, langs, cfg, context, route));
   try {
     const ms = remaining(end - 3000, 1000);
     const uuid = await bounded(saveReply(env, i, { original: job.text, translation: content }), ms);
@@ -219,6 +265,24 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
   } catch {
     console.warn("Could not save reply context");
     return { content };
+  }
+}
+
+async function routeDifficulty(item: DifficultyInput, cfg: LlmConfig): Promise<RouteDecision> {
+  if (!needsDifficultyRouting(cfg)) return { hard: false };
+  try {
+    const ms = remaining(cfg.deadline ?? Date.now() + 1500, 1500);
+    const result = await classifyDifficulty(item, cfg, AbortSignal.timeout(ms));
+    console.log({
+      stage: "decision",
+      mode: "difficulty-only",
+      tier: result.hard ? "hard" : "standard",
+      ...(result.hardScore !== undefined && { hardScore: result.hardScore }),
+    });
+    return result;
+  } catch {
+    console.warn({ stage: "decision", fallback: "standard-tier" });
+    return { hard: false };
   }
 }
 

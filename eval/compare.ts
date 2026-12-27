@@ -10,8 +10,18 @@ import type { Usage } from "../src/runtime";
 const langs = { primary: "Chinese", secondary: "English" };
 const live = argv.includes("--live");
 if (live && existsSync(".dev.vars")) loadEnvFile(".dev.vars");
-if (live && !env.LLM_API_KEY) throw new Error("An OpenRouter LLM_API_KEY is required for --live");
-const cfg = resolveLlmConfig({ LLM_API_KEY: live ? env.LLM_API_KEY! : "" });
+const apiKey = env.GEMINI_API_KEY || env.LLM_API_KEY || "";
+if (live && !apiKey) throw new Error("A Gemini API key (GEMINI_API_KEY) is required for --live");
+const cfg = resolveLlmConfig({
+  GEMINI_API_KEY: live ? apiKey : "",
+  LLM_BASE_URL: env.LLM_BASE_URL,
+  LLM_MODEL: env.LLM_MODEL,
+  DECISION_HARD_THRESHOLD: env.DECISION_HARD_THRESHOLD,
+});
+const decisionCfg = {
+  ...cfg,
+  hardModel: (env.LLM_HARD_MODEL || "gemini-3.5-flash-lite").replace(/^models\//, ""),
+};
 
 function lighter(n: number) {
   return [
@@ -105,15 +115,16 @@ async function run() {
     const decisionUsage: Usage[] = [];
     const start = Date.now();
     let fallback = false;
-    const picked = await decide(
+    const outcome = await decide(
       conversation,
       langs,
-      { ...cfg, report: (u) => decisionUsage.push(u) },
+      { ...decisionCfg, report: (u) => decisionUsage.push(u) },
       AbortSignal.timeout(1500),
     ).catch(() => {
       fallback = true;
-      return [];
+      return { evidence: [], hard: false, hardScore: undefined };
     });
+    const picked = outcome.evidence;
     const decisionMs = Date.now() - start;
     const groups = { A: [], B: conversation.candidates, C: picked, D: gold };
     const entries = [];
@@ -139,6 +150,8 @@ async function run() {
       oracle: sample.oracle,
       fallback,
       chosen: picked.map((c) => c.id).join("_") || "empty",
+      hard: outcome.hard,
+      hardScore: outcome.hardScore,
       decisionMs,
       decisionUsage,
       answers: entries.map(({ group, ms, usage }) => ({ group, ms, usage })),

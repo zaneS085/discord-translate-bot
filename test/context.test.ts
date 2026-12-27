@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildConversation, protectText, selectedContext, type Message } from "../src/context";
-import { combinations, selectEvidence } from "../src/decision";
+import {
+  classifyDifficulty,
+  combinations,
+  decide,
+  needsDifficultyRouting,
+  selectDifficulty,
+  selectEvidence,
+} from "../src/decision";
 import { collectHistory, isGuildInteraction } from "../src/discord";
 
 const now = Date.parse("2026-01-01T10:00:00Z");
@@ -164,6 +171,80 @@ describe("Decision contract", () => {
       })),
     ])
       expect(selectEvidence({ answers }, options)).toEqual([]);
+  });
+  it("evaluates two-tier hard difficulty with noul threshold and rejects invalid answers", () => {
+    expect(selectDifficulty({ answers: { hard: { type: "noul", noul: 0.72 } } })).toEqual({
+      hard: true,
+      hardScore: 0.72,
+    });
+    expect(selectDifficulty({ answers: { hard: { type: "noul", noul: 0.64 } } })).toEqual({
+      hard: false,
+      hardScore: 0.64,
+    });
+    expect(selectDifficulty({ answers: { hard: { type: "noul", noul: 0.72 } } }, 0.8)).toEqual({
+      hard: false,
+      hardScore: 0.72,
+    });
+    for (const answers of [
+      {},
+      { hard: { type: "noul", noul: 0.05, confidence: 0.99 } },
+      { hard: { type: "choice", choice: "hard", confidence: 0.99 } },
+      { hard: { type: "noul", noul: NaN } },
+      { hard: { type: "noul", noul: 1.5 } },
+    ]) {
+      expect(selectDifficulty({ answers }).hard).toBe(false);
+    }
+  });
+  it("only enables difficulty routing when a distinct hardModel is configured", () => {
+    const base = { baseUrl: "https://llm.example/v1beta", model: "gemini-3.1-flash-lite", apiKey: "k" };
+    expect(needsDifficultyRouting(base)).toBe(false);
+    expect(needsDifficultyRouting({ ...base, hardModel: "gemini-3.1-flash-lite" })).toBe(false);
+    expect(needsDifficultyRouting({ ...base, hardModel: "gemini-3.5-flash-lite" })).toBe(true);
+    expect(
+      needsDifficultyRouting({
+        ...base,
+        fastModel: "gemma-4-31b-it",
+        hardModel: "gemini-3.1-flash-lite",
+      }),
+    ).toBe(true);
+  });
+  it("bundles hard question into decide() when routed and clips long text in classifyDifficulty()", async () => {
+    const payloads: any[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      payloads.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        answers: {
+          useful: yes,
+          evidence: pair,
+          hard: { type: "noul", noul: 0.88 },
+        },
+      });
+    });
+    const conv = buildConversation("11", target, "Great. Just great.", [1, 2, 3, 4].map((n) => msg(n)));
+    const langs = { primary: "Chinese", secondary: "English" };
+    const single = { baseUrl: "https://llm.example/v1beta", model: "gemini-3.1-flash-lite", apiKey: "k" };
+    const routed = { ...single, fastModel: "gemma-4-31b-it", hardModel: "gemini-3.5-flash-lite" };
+
+    const r1 = await decide(conv, langs, single, signal);
+    expect(r1.hard).toBe(false);
+    expect(payloads[0].questions).not.toHaveProperty("hard");
+
+    const r2 = await decide(conv, langs, routed, signal);
+    expect(r2.hard).toBe(true);
+    expect(r2.hardScore).toBe(0.88);
+    expect(r2.evidence.map((c) => c.id)).toEqual(["m1", "m4"]);
+    expect(payloads[1].questions.hard.type).toBe("noul");
+
+    const diff = await classifyDifficulty(
+      { text: "😀".repeat(1600), context: "测".repeat(600), direction: "Translate to English." },
+      routed,
+      signal,
+    );
+    expect(diff).toEqual({ hard: true, hardScore: 0.88 });
+    expect(Object.keys(payloads[2].questions)).toEqual(["hard"]);
+    const parsedInput = JSON.parse(payloads[2].input);
+    expect(Array.from(parsedInput.current.text)).toHaveLength(1500);
+    expect(Array.from(parsedInput.context)).toHaveLength(480);
   });
 });
 

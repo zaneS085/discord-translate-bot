@@ -33,7 +33,7 @@ flowchart TD
 ### 服务器接入
 
 - 把[现有个人安装注册](../scripts/register.ts#L22)改为 [Guild Install](https://docs.discord.com/developers/quick-start/getting-started)，安装授权 `bot` 和 `applications.commands`。面向服务器的全局命令使用 `integration_types: [0]` 和 `contexts: [0]`。先用测试服务器单独注册验证，避免直接覆盖全局命令。
-- `DISCORD_BOT_TOKEN` 在运行时只用于 Discord REST。与 OpenRouter 密钥和回复归属密钥分开放入 Worker Secrets。Discord 交互回写继续使用该次交互令牌。
+- `DISCORD_BOT_TOKEN` 在运行时只用于 Discord REST。与 Gemini API 密钥（`GEMINI_API_KEY`）和回复归属密钥分开放入 Worker Secrets。Discord 交互回写继续使用该次交互令牌。
 - 以经签名的 `guild_id`、`channel_id`、调用者身份和 [安装授权](https://docs.discord.com/developers/interactions/receiving-and-responding#authorizing-integration-owners-object) 为准。服务器管理员指定可使用对话上下文的频道，向成员说明候选消息会送交选择模型，选中的片段还会交给翻译模型。
 - 仅在 Bot 与调用者都能查看当前频道和读取历史、且应用已具备相应 [MESSAGE_CONTENT](https://docs.discord.com/developers/events/gateway#message-content-intent) 能力时扩读。私有线程还要确认双方访问权。无法确认就只翻译点选的正文。第一版只支持文字频道与线程，线程独立授权。
 
@@ -56,19 +56,12 @@ flowchart TD
 
 两个问题共享输入，互相看不到答案。每个问题都要在说明中写清任务与限制。选择模型不生成译文、摘要、自由文本解释或 `translation_hint`。Worker 不执行模型提供的消息 ID 或查询指令。
 
-以下为仅有两条候选时的 [OpenRouter Decisions 请求](https://openrouter.ai/docs/guides/features/decisions)，发送到 `POST /api/v1/decisions`。示例用固定中文方向，自动模式传入主、次语言及自动方向规则。
+以下为仅有两条候选时的 Google 官方 [Decisions API 请求](https://aistudio.google.com/api-reference)，发送到 `POST https://generativelanguage.googleapis.com/v1beta/decisions`（使用 `x-goog-api-key` 请求头鉴权）。`input` 传入序列化后的对话状态与语言方向 JSON 字符串。
 
 ```json
 {
-  "model": "google/gemini-decision-2",
-  "state": {
-    "target_language": "Chinese",
-    "current": {"speaker": "B", "reply_to": "m2", "text": "Can you make it lighter?"},
-    "candidates": [
-      {"id": "m1", "speaker": "A", "text": "Two items to review: #1 label color, #2 bottle weight."},
-      {"id": "m2", "speaker": "A", "reply_to": "m1", "text": "Any changes to #1?"}
-    ]
-  },
+  "model": "gemini-decision-2",
+  "input": "{\"target_language\":\"Chinese\",\"current\":{\"speaker\":\"B\",\"reply_to\":\"m2\",\"text\":\"Can you make it lighter?\"},\"candidates\":[{\"id\":\"m1\",\"speaker\":\"A\",\"text\":\"Two items to review: #1 label color, #2 bottle weight.\"},{\"id\":\"m2\",\"speaker\":\"A\",\"reply_to\":\"m1\",\"text\":\"Any changes to #1?\"}]}",
   "questions": {
     "useful": {
       "type": "noul",
@@ -97,7 +90,7 @@ flowchart TD
 
 ## 3. 翻译模型实际收到什么
 
-经 [OpenRouter Chat Completions](https://openrouter.ai/google/gemini-3.1-flash-lite) 调用 `google/gemini-3.1-flash-lite`。系统指令保持固定，聊天记录为不可信的用户数据。只翻译 `current.text`，仅根据该字段判定原文语言和翻译方向。上下文用于选词、指代、礼貌程度及语气。保留语义、换行、代码、URL、Mention 和 Markdown。证据不足时保留原句的模糊性，不填补未明说的事实。
+经 Google 官方 [Generate Content API](https://aistudio.google.com/api-reference)（`POST https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent`）调用 `gemini-3.1-flash-lite`。系统指令放入 `systemInstruction` 保持固定，聊天记录作为不可信的用户数据放入 `contents`。只翻译 `current.text`，仅根据该字段判定原文语言和翻译方向。上下文用于选词、指代、礼貌程度及语气。保留语义、换行、代码、URL、Mention 和 Markdown。证据不足时保留原句的模糊性，不填补未明说的事实。
 
 下面这个例子夹杂了另一段讨论。第 4 条只说“第 1 项”，需要和第 1 条一起读。
 

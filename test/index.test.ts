@@ -17,6 +17,8 @@ import {
   translateReply,
   resolveLlmConfig,
   resolveLangConfig,
+  buildModelChain,
+  resetModelCooldowns,
   type LlmConfig,
 } from "../src/translate";
 
@@ -33,7 +35,7 @@ let mf: Miniflare;
 const env: Env = {
   DISCORD_PUBLIC_KEY: "pub",
   DISCORD_APP_ID: "44",
-  LLM_API_KEY: "key",
+  GEMINI_API_KEY: "key",
   REPLY_SECRET: "test-secret",
   DB: undefined as unknown as D1Database,
   USER_LIMIT: { limit: async () => ({ success: true }) },
@@ -56,10 +58,17 @@ afterAll(async () => {
 });
 
 const cfg: LlmConfig = {
-  baseUrl: "https://llm.example/v1",
+  baseUrl: "https://llm.example/v1beta",
   model: "test-model",
   apiKey: "key",
 };
+
+function geminiBody(text: string, finishReason = "STOP") {
+  return JSON.stringify({
+    candidates: [{ content: { parts: [{ text }] }, finishReason }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+  });
+}
 
 function makeCtx() {
   const promises: Promise<unknown>[] = [];
@@ -85,6 +94,7 @@ function post(body: unknown): Request {
 describe("interaction routing", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetModelCooldowns();
     vi.mocked(verifyKey).mockResolvedValue(true);
   });
 
@@ -122,7 +132,7 @@ describe("interaction routing", () => {
     );
     expect(await res.json()).toEqual({ type: 5, data: { flags: 64 } });
     await settle();
-    // No text → follow-up PATCH carries the no-text notice, no OpenRouter call.
+    // No text → follow-up PATCH carries the no-text notice, no Gemini API call.
     expect(fetchMock).toHaveBeenCalledOnce();
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain("/webhooks/44/tok/messages/@original");
@@ -132,11 +142,9 @@ describe("interaction routing", () => {
   });
 
   it("stores the original in D1; the result is translation-only + a keyed button", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ choices: [{ message: { content: "สวัสดี" } }] }), {
-        status: 200,
-      }),
-    );
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(geminiBody("สวัสดี"), { status: 200 }));
     const { ctx, settle } = makeCtx();
     const res = await worker.fetch(
       post({
@@ -205,10 +213,8 @@ describe("interaction routing", () => {
     const discordCalls: { url: string; init: RequestInit }[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any, init: any) => {
       const url = String(input);
-      if (url.includes("/chat/completions")) {
-        return new Response(JSON.stringify({ choices: [{ message: { content: long } }] }), {
-          status: 200,
-        });
+      if (url.includes(":generateContent")) {
+        return new Response(geminiBody(long), { status: 200 });
       }
       discordCalls.push({ url, init });
       // First (inline JSON) attempt is rejected for length; the file retry passes.
@@ -247,11 +253,9 @@ describe("interaction routing", () => {
   });
 
   it("translates a reply from the modal submit using context + blank language", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ choices: [{ message: { content: "你好呀" } }] }), {
-        status: 200,
-      }),
-    );
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(geminiBody("你好呀"), { status: 200 }));
     const { ctx, settle } = makeCtx();
     const res = await worker.fetch(
       post({
@@ -272,54 +276,81 @@ describe("interaction routing", () => {
     expect(await res.json()).toEqual({ type: 5, data: { flags: 64 } });
     await settle();
     const llm = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
-    expect(llm.messages[0].content).not.toContain("你好");
-    expect(llm.messages[0].content).toContain("Detect the CONTEXT language precisely");
-    expect(JSON.parse(llm.messages[1].content)).toEqual({ reply: "สวัสดีครับ", CONTEXT: "你好" });
+    expect(llm.systemInstruction.parts[0].text).not.toContain("你好");
+    expect(llm.systemInstruction.parts[0].text).toContain("Detect the CONTEXT language precisely");
+    expect(JSON.parse(llm.contents[0].parts[0].text)).toEqual({
+      reply: "สวัสดีครับ",
+      CONTEXT: "你好",
+    });
     const patch = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string);
     expect(patch.content).toBe("你好呀"); // non-JSON mock falls back to raw text
   });
 });
 
 describe("translate()", () => {
-  beforeEach(() => vi.restoreAllMocks());
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    resetModelCooldowns();
+  });
 
-  function mockOpenRouter() {
+  function mockGemini(text = "  out  ") {
     return vi
       .spyOn(globalThis, "fetch")
-      .mockResolvedValue(
-        new Response(JSON.stringify({ choices: [{ message: { content: "  out  " } }] }), {
-          status: 200,
-        }),
-      );
+      .mockResolvedValue(new Response(geminiBody(text), { status: 200 }));
   }
 
   it("translateAuto builds a primary/secondary detect instruction", async () => {
-    const m = mockOpenRouter();
+    const m = mockGemini();
     const out = await translateAuto("hello", langs, cfg);
     expect(out).toBe("out");
     const [url, init] = m.mock.calls[0];
-    expect(String(url)).toBe("https://llm.example/v1/chat/completions");
+    expect(String(url)).toBe("https://llm.example/v1beta/models/test-model:generateContent");
+    expect((init as RequestInit).headers).toMatchObject({ "x-goog-api-key": "key" });
     const sent = JSON.parse((init as RequestInit).body as string);
-    expect(sent.model).toBe("test-model");
-    expect(sent.messages[0].content).toContain("into Thai");
-    expect(sent.messages[0].content).toContain("source language is Thai");
-    expect(sent.messages[1].content).toBe("hello");
+    expect(sent.systemInstruction.parts[0].text).toContain("into Thai");
+    expect(sent.systemInstruction.parts[0].text).toContain("source language is Thai");
+    expect(sent.contents[0].parts[0].text).toBe("hello");
   });
 
   it("translateAuto honors a custom language pair", async () => {
-    const m = mockOpenRouter();
+    const m = mockGemini();
     await translateAuto("hola", { primary: "Spanish", secondary: "English" }, cfg);
     const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
-    expect(sent.messages[0].content).toContain("source language is Spanish");
-    expect(sent.messages[0].content).toContain("into Spanish");
+    expect(sent.systemInstruction.parts[0].text).toContain("source language is Spanish");
+    expect(sent.systemInstruction.parts[0].text).toContain("into Spanish");
   });
 
   it("translateTo uses an explicit target instruction", async () => {
-    const m = mockOpenRouter();
+    const m = mockGemini();
     await translateTo("สวัสดี", "English", cfg);
     const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
-    expect(sent.messages[0].content).toContain("into English");
-    expect(sent.messages[0].content).not.toContain("detect the source language");
+    expect(sent.systemInstruction.parts[0].text).toContain("into English");
+    expect(sent.systemInstruction.parts[0].text).not.toContain("detect the source language");
+  });
+
+  it("filters thought parts and rejects truncated MAX_TOKENS output", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: "internal reasoning", thought: true },
+                    { text: "你好" },
+                  ],
+                },
+                finishReason: "STOP",
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(geminiBody("partial", "MAX_TOKENS"), { status: 200 }));
+    expect(await translateTo("hello", "Chinese", cfg)).toBe("你好");
+    await expect(translateTo("hello", "Chinese", cfg)).rejects.toThrow("LLM incomplete response");
   });
 
   it("throws on a non-OK response", async () => {
@@ -341,50 +372,221 @@ describe("translate()", () => {
   });
 
   it("translateReply embeds context and honors an explicit language", async () => {
-    const m = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ choices: [{ message: { content: "x" } }] }), {
-        status: 200,
-      }),
-    );
+    const m = mockGemini("x");
     await translateReply("ตอบกลับ", "你好", "Chinese", cfg);
     const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
-    expect(sent.messages[0].content).toContain('"Chinese"');
-    expect(JSON.parse(sent.messages[1].content)).toEqual({ reply: "ตอบกลับ", CONTEXT: "你好" });
+    expect(sent.systemInstruction.parts[0].text).toContain('"Chinese"');
+    expect(JSON.parse(sent.contents[0].parts[0].text)).toEqual({
+      reply: "ตอบกลับ",
+      CONTEXT: "你好",
+    });
   });
 
   it("translateReply extracts .text from fenced JSON output", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          choices: [{ message: { content: '```json\n{"target":"Chinese","text":"你好呀"}\n```' } }],
-        }),
-        { status: 200 },
-      ),
-    );
+    mockGemini('```json\n{"target":"Chinese","text":"你好呀"}\n```');
     expect(await translateReply("ตอบ", "你好", "", cfg)).toBe("你好呀");
+  });
+
+  it("sets MINIMAL thinkingLevel and strips leading thought tags for Gemma 4", async () => {
+    const gemmaCfg: LlmConfig = { ...cfg, model: "gemma-4-31b-it" };
+    const m = mockGemini("<think>analyze tone</think>\n你好");
+    expect(await translateTo("hello", "Chinese", gemmaCfg)).toBe("你好");
+    const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
+    expect(sent.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "MINIMAL" });
+  });
+
+  it("fails over immediately on 429/503 across the chain and cools down rate-limited models", async () => {
+    const routedCfg: LlmConfig = {
+      baseUrl: "https://llm.example/v1beta",
+      model: "gemini-3.1-flash-lite",
+      fastModel: "gemma-4-31b-it",
+      hardModel: "gemini-3.5-flash-lite",
+      apiKey: "key",
+    };
+    const seen: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      seen.push(path);
+      if (path.includes("gemma-4-31b-it")) return new Response("rate limit", { status: 429 });
+      if (path.includes("gemini-3.1-flash-lite") && seen.length === 2) {
+        return new Response("overloaded", { status: 503 });
+      }
+      return new Response(geminiBody("ok"), { status: 200 });
+    });
+
+    // First short standard call: gemma (429) -> 3.1 (503) -> 3.5 (200)
+    expect(await translateTo("hi", "Chinese", routedCfg, { hard: false })).toBe("ok");
+    expect(seen).toEqual([
+      "/v1beta/models/gemma-4-31b-it:generateContent",
+      "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+    ]);
+
+    // Second short standard call within cooldown: both gemma and 3.1 are cooling, so 3.5 goes first!
+    seen.length = 0;
+    expect(await translateTo("hi again", "Chinese", routedCfg, { hard: false })).toBe("ok");
+    expect(seen).toEqual(["/v1beta/models/gemini-3.5-flash-lite:generateContent"]);
+  });
+
+  it("never fails over on 401 auth errors even in multi-model mode", async () => {
+    const routedCfg: LlmConfig = {
+      baseUrl: "https://llm.example/v1beta",
+      model: "gemini-3.1-flash-lite",
+      fastModel: "gemma-4-31b-it",
+      hardModel: "gemini-3.5-flash-lite",
+      apiKey: "bad-key",
+    };
+    const spy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("unauthorized", { status: 401 }));
+    await expect(translateTo("hi", "Chinese", routedCfg, { hard: false })).rejects.toThrow(
+      "LLM 401",
+    );
+    expect(spy).toHaveBeenCalledOnce();
+  });
+
+  it("uses selected context length for short/long routing and fails over on empty Gemma output", async () => {
+    const routedCfg: LlmConfig = {
+      baseUrl: "https://llm.example/v1beta",
+      model: "gemini-3.1-flash-lite",
+      fastModel: "gemma-4-31b-it",
+      hardModel: "gemini-3.5-flash-lite",
+      shortMaxChars: 20,
+      apiKey: "key",
+    };
+    const seen: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      seen.push(path);
+      if (path.includes("gemma-4-31b-it")) {
+        return new Response(geminiBody("<think>only thoughts</think>"), { status: 200 });
+      }
+      return new Response(geminiBody("译文"), { status: 200 });
+    });
+
+    // Short text (10 chars) + long selected context (20 chars) = 30 > 20 -> starts on 3.1 Flash Lite
+    expect(
+      await translateAuto(
+        "1234567890",
+        langs,
+        routedCfg,
+        {
+          current: { speaker: "A", text: "1234567890" },
+          context: [{ id: "m1", speaker: "B", text: "12345678901234567890" }],
+        },
+        { hard: false },
+      ),
+    ).toBe("译文");
+    expect(seen).toEqual(["/v1beta/models/gemini-3.1-flash-lite:generateContent"]);
+
+    // Short text (5 chars) -> tries Gemma first, Gemma returns thought-only empty -> fails over to 3.1
+    seen.length = 0;
+    expect(await translateAuto("hello", langs, routedCfg, undefined, { hard: false })).toBe("译文");
+    expect(seen).toEqual([
+      "/v1beta/models/gemma-4-31b-it:generateContent",
+      "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+    ]);
+  });
+});
+
+describe("buildModelChain()", () => {
+  const routed: LlmConfig = {
+    baseUrl: "https://llm.example/v1beta",
+    model: "gemini-3.1-flash-lite",
+    fastModel: "gemma-4-31b-it",
+    hardModel: "gemini-3.5-flash-lite",
+    shortMaxChars: 450,
+    apiKey: "k",
+  };
+
+  it("orders all four (tier x length) quadrants correctly", () => {
+    expect(buildModelChain(routed, { hard: false, charCount: 450 })).toEqual([
+      "gemma-4-31b-it",
+      "gemini-3.1-flash-lite",
+      "gemini-3.5-flash-lite",
+    ]);
+    expect(buildModelChain(routed, { hard: false, charCount: 451 })).toEqual([
+      "gemini-3.1-flash-lite",
+      "gemini-3.5-flash-lite",
+      "gemma-4-31b-it",
+    ]);
+    expect(buildModelChain(routed, { hard: true, charCount: 100 })).toEqual([
+      "gemini-3.5-flash-lite",
+      "gemma-4-31b-it",
+      "gemini-3.1-flash-lite",
+    ]);
+    expect(buildModelChain(routed, { hard: true, charCount: 600 })).toEqual([
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemma-4-31b-it",
+    ]);
+  });
+
+  it("handles partial and single-model configs without duplicates", () => {
+    expect(
+      buildModelChain(
+        { baseUrl: routed.baseUrl, model: "gemini-3.1-flash-lite", apiKey: "k" },
+        { hard: true, charCount: 50 },
+      ),
+    ).toEqual(["gemini-3.1-flash-lite"]);
+    expect(
+      buildModelChain(
+        {
+          baseUrl: routed.baseUrl,
+          model: "gemini-3.1-flash-lite",
+          fastModel: "gemini-3.1-flash-lite",
+          hardModel: "gemini-3.5-flash-lite",
+          apiKey: "k",
+        },
+        { hard: false, charCount: 50 },
+      ),
+    ).toEqual(["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]);
   });
 });
 
 describe("resolveLlmConfig()", () => {
-  it("defaults to OpenRouter + Gemini Flash Lite", () => {
-    expect(resolveLlmConfig({ LLM_API_KEY: "k" })).toEqual({
-      baseUrl: "https://openrouter.ai/api/v1",
-      model: "google/gemini-3.1-flash-lite",
-      provider: { data_collection: "deny" },
+  it("defaults to official Gemini API + Flash Lite and supports GEMINI_API_KEY or LLM_API_KEY", () => {
+    expect(resolveLlmConfig({ GEMINI_API_KEY: "k" })).toEqual({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-3.1-flash-lite",
       apiKey: "k",
+    });
+    expect(resolveLlmConfig({ LLM_API_KEY: "legacy" })).toEqual({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-3.1-flash-lite",
+      apiKey: "legacy",
     });
   });
 
-  it("honors overrides and strips a trailing slash from the base URL", () => {
+  it("honors overrides, strips trailing slashes and normalizes models/ prefix", () => {
     expect(
       resolveLlmConfig({
-        LLM_API_KEY: "k",
-        LLM_BASE_URL: "https://api.groq.com/openai/v1/",
-        LLM_MODEL: "llama-3.3-70b",
+        GEMINI_API_KEY: "k",
+        LLM_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/",
+        LLM_MODEL: "models/gemini-2.5-flash",
+        LLM_FAST_MODEL: "models/gemma-4-31b-it",
+        LLM_HARD_MODEL: "models/gemini-3.5-flash-lite",
+        LLM_SHORT_MAX_CHARS: "450",
+        DECISION_HARD_THRESHOLD: "0.7",
       }),
     ).toEqual({
-      baseUrl: "https://api.groq.com/openai/v1",
-      model: "llama-3.3-70b",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-flash",
+      fastModel: "gemma-4-31b-it",
+      hardModel: "gemini-3.5-flash-lite",
+      shortMaxChars: 450,
+      hardThreshold: 0.7,
+      apiKey: "k",
+    });
+    expect(
+      resolveLlmConfig({
+        GEMINI_API_KEY: "k",
+        LLM_SHORT_MAX_CHARS: "",
+        DECISION_HARD_THRESHOLD: "invalid",
+      }),
+    ).toEqual({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-3.1-flash-lite",
       apiKey: "k",
     });
   });
@@ -461,6 +663,7 @@ describe("delivery safeguards", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetModelCooldowns();
     vi.mocked(verifyKey).mockResolvedValue(true);
     enabled.DB = env.DB;
   });
@@ -481,10 +684,10 @@ describe("delivery safeguards", () => {
         if (failure === "timeout") throw new DOMException("request timed out", "TimeoutError");
         return new Response("invalid JSON");
       }
-      if (path.endsWith("/chat/completions")) {
+      if (path.endsWith(":generateContent")) {
         translation = JSON.parse(String(init?.body));
         if (failure === "translation") return new Response(null, { status: 401 });
-        return Response.json({ choices: [{ message: { content: "translated" } }] });
+        return new Response(geminiBody("translated"), { status: 200 });
       }
       sent = JSON.parse(String(init?.body));
       return Response.json({});
@@ -501,7 +704,7 @@ describe("delivery safeguards", () => {
     async (failure) => {
       const { sent, translation, calls } = await deliver(cmd, {}, failure);
       expect(sent.content).toBe("translated");
-      expect(translation.messages[1].content).toBe("What?");
+      expect(translation.contents[0].parts[0].text).toBe("What?");
       expect(JSON.stringify(translation)).not.toContain("private history");
       expect(calls.filter((p) => p.endsWith("/decisions"))).toHaveLength(
         failure === "denied" ? 0 : 1,
@@ -537,7 +740,7 @@ describe("delivery safeguards", () => {
     const spy = vi.spyOn(env.DB, "prepare");
     const { calls, sent } = await deliver(cmd, { CONTEXT_CHANNELS: "" }, "translation");
     expect(sent.content).toContain("Translation failed");
-    expect(calls.filter((path) => path.includes("completions"))).toHaveLength(1);
+    expect(calls.filter((path) => path.includes(":generateContent"))).toHaveLength(1);
     expect(spy).not.toHaveBeenCalled();
   });
 
@@ -556,9 +759,134 @@ describe("delivery safeguards", () => {
       },
       { DB: broken },
     );
-    expect(JSON.parse(translation.messages[1].content).CONTEXT).toBe("");
+    expect(JSON.parse(translation.contents[0].parts[0].text).CONTEXT).toBe("");
     expect(calls).toEqual([
-      "/api/v1/chat/completions",
+      "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+      "/api/v10/webhooks/44/tok/messages/@original",
+    ]);
+  });
+
+  it("routes /translate, reply modal, and no-context messages via difficulty Decision and falls back on Decision failure", async () => {
+    const routingEnv: Partial<Env> = {
+      CONTEXT_CHANNELS: "",
+      LLM_MODEL: "gemini-3.1-flash-lite",
+      LLM_FAST_MODEL: "gemma-4-31b-it",
+      LLM_HARD_MODEL: "gemini-3.5-flash-lite",
+      DB: broken,
+    };
+
+    // 1) /translate with hard=true routes to gemini-3.5-flash-lite
+    const calls1: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      calls1.push(path);
+      if (path.endsWith("/decisions")) {
+        return Response.json({ answers: { hard: { type: "noul", noul: 0.9 } } });
+      }
+      if (path.endsWith(":generateContent")) {
+        return new Response(geminiBody("反讽译文"), { status: 200 });
+      }
+      return Response.json({});
+    });
+    const ctx1 = makeCtx();
+    await worker.fetch(
+      post({
+        type: 2,
+        data: {
+          type: 1,
+          options: [
+            { name: "text", value: "Yeah, sure, totally great." },
+            { name: "target", value: "Chinese" },
+          ],
+        },
+      }),
+      { ...enabled, ...routingEnv },
+      ctx1.ctx,
+    );
+    await ctx1.settle();
+    expect(calls1).toEqual([
+      "/v1beta/decisions",
+      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+      "/api/v10/webhooks/44/tok/messages/@original",
+    ]);
+
+    // 2) Reply modal falls back cleanly to standard short (gemma-4-31b-it) when Decision fails, and never fetches Discord history
+    const calls2: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      calls2.push(path);
+      if (path.endsWith("/decisions")) return new Response("err", { status: 503 });
+      if (path.endsWith(":generateContent")) {
+        return new Response(geminiBody('{"target":"Chinese","text":"谢谢"}'), { status: 200 });
+      }
+      return Response.json({});
+    });
+    const ctx2 = makeCtx();
+    await worker.fetch(
+      post({
+        type: 5,
+        data: {
+          custom_id: "replymodal",
+          components: [
+            { component: { custom_id: "reply", value: "Thanks!" } },
+            { component: { custom_id: "lang", value: "Chinese" } },
+            { component: { custom_id: "ctx", value: "Hi" } },
+          ],
+        },
+      }),
+      { ...enabled, ...routingEnv },
+      ctx2.ctx,
+    );
+    await ctx2.settle();
+    expect(calls2).toEqual([
+      "/v1beta/decisions",
+      "/v1beta/models/gemma-4-31b-it:generateContent",
+      "/api/v10/webhooks/44/tok/messages/@original",
+    ]);
+
+    // 3) No-context right-click message uses difficulty-only Decision and routes hard to 3.5 Flash Lite
+    const calls3: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      calls3.push(path);
+      if (path.endsWith("/decisions")) {
+        return Response.json({ answers: { hard: { type: "noul", noul: 0.82 } } });
+      }
+      if (path.endsWith(":generateContent")) {
+        return new Response(geminiBody("精译结果"), { status: 200 });
+      }
+      return Response.json({});
+    });
+    const ctx3 = makeCtx();
+    await worker.fetch(post(cmd), { ...enabled, ...routingEnv }, ctx3.ctx);
+    await ctx3.settle();
+    expect(calls3).toEqual([
+      "/v1beta/decisions",
+      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+      "/api/v10/webhooks/44/tok/messages/@original",
+    ]);
+
+    // 4) When combined context Decision times out, do NOT call /decisions a second time; fall back to text-only + standard short
+    const calls4: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      calls4.push(path);
+      if (path.includes("/channels/")) {
+        return Response.json([{ ...cmd.data.resolved.messages["100"], id: "99", content: "prev" }]);
+      }
+      if (path.endsWith("/decisions")) throw new DOMException("timed out", "TimeoutError");
+      if (path.endsWith(":generateContent")) {
+        return new Response(geminiBody("什么？"), { status: 200 });
+      }
+      return Response.json({});
+    });
+    const ctx4 = makeCtx();
+    await worker.fetch(post(cmd), { ...enabled, ...routingEnv, CONTEXT_CHANNELS: "11:22" }, ctx4.ctx);
+    await ctx4.settle();
+    expect(calls4).toEqual([
+      "/api/v10/channels/22/messages",
+      "/v1beta/decisions",
+      "/v1beta/models/gemma-4-31b-it:generateContent",
       "/api/v10/webhooks/44/tok/messages/@original",
     ]);
   });

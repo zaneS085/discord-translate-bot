@@ -2,7 +2,7 @@
 
 Cloudflare Worker 接收服务器内的 Discord 交互。用户主动触发翻译，只有调用者可见。Bot 不监听全部消息，不需要常驻 Gateway。
 
-- **右键消息 → Apps → Translate**。按正文判断翻译方向。启用上下文的频道会先由 Gemini Decision 2 筛选，再由 Gemini 3.1 Flash Lite 翻译。
+- **右键消息 → Apps → Translate**。按正文判断翻译方向。启用上下文的频道由 Gemini Decision 2 在单次请求中同时完成上下文筛选和两档难度判断；未启用上下文时仅做轻量化难度判断，自动路由到常规池（Gemma 4 31B / Gemini 3.1 Flash Lite）或困难档（Gemini 3.5 Flash Lite）。
 - **Translate a reply**。点击按钮后可以编辑或清空原文，填写回复草稿。目标语言留空时沿用原文语言。两者都为空时需指定语言。
 - **`/translate text:… target:…`**。直接翻译草稿，默认使用第二语言。不会附带频道历史。
 
@@ -10,7 +10,7 @@ Cloudflare Worker 接收服务器内的 Discord 交互。用户主动触发翻�
 
 ## 本地验证
 
-推荐 Node.js 22.20 或更高版本。以下命令使用本地 D1 与模拟的 Discord、OpenRouter 响应，不会注册命令或部署。
+推荐 Node.js 22.20 或更高版本。以下命令使用本地 D1 与模拟的 Discord、Gemini API 响应，不会注册命令或部署。
 
 ```sh
 npm ci
@@ -34,7 +34,7 @@ npx wrangler deploy --dry-run --outdir dist
 | `DISCORD_APP_ID`、`DISCORD_PUBLIC_KEY` | General Information 下的 Application ID 和 Public Key |
 | `DISCORD_BOT_TOKEN` | Bot 页面生成，用于命令注册和经过授权的历史读取 |
 | `DISCORD_TEST_GUILD_ID` | 测试服务器 ID，仅供注册脚本使用 |
-| `LLM_API_KEY` | [OpenRouter 密钥](https://openrouter.ai/keys)，供两个模型共用 |
+| `GEMINI_API_KEY` | [Google AI Studio API 密钥](https://aistudio.google.com/apikey)（[官方 API 参考](https://aistudio.google.com/api-reference)），供两个 Gemini 模型共用；也兼容旧变量名 `LLM_API_KEY` |
 | `REPLY_SECRET` | 独立随机值，建议至少 32 个随机字节。可通过密码管理器生成。轮换后旧按钮无法恢复原文 |
 
 先运行 `npm run register -- --link-only` 获取安装链接。完成安装后执行 `npm run register`，只向测试服务器逐条注册这两个命令。准备推广到所有安装服务器时才用 `npm run register -- --global`。脚本会更新同名同类型命令，保留其他命令。完成全局注册后可在开发者工具中移除测试服务器的同名覆盖项。
@@ -46,11 +46,14 @@ npx wrangler deploy --dry-run --outdir dist
 开启历史需要 [Message Content Intent](https://docs.discord.com/developers/events/gateway#message-content-intent) 和 Discord 可能要求的批准。Bot 与调用者都要拥有 [View Channel 和 Read Message History](https://docs.discord.com/developers/topics/permissions)。私有线程还会核对双方成员身份。不会去其他频道补取历史。
 
 - 每次只读取目标消息之前的 8 条和必要时的一条直接引用。普通候选限 10 分钟内。引用可更早。每条候选最多 240 个 Unicode 码点。
-- 最多 6 条候选会连同正文发送到 [Decision 2](https://openrouter.ai/google/gemini-decision-2) 的 [Decisions 接口](https://openrouter.ai/docs/guides/features/decisions)。Worker 只接受预先生成的空集、单条或双条组合。
-- [Flash Lite](https://openrouter.ai/google/gemini-3.1-flash-lite) 最多收到 2 条入选片段。超时、上下文不可用或判断不可靠时只发送正文。候选和判断结果不写 D1。启用前应向频道成员说明发送给第三方处理的数据范围。
-- 使用 OpenRouter 默认端点时两个接口都指定 [data_collection 为 deny](https://openrouter.ai/docs/guides/routing/provider-selection)。如改用其他 `LLM_BASE_URL`，请确认服务支持两种接口并核对数据处理条款。运行日志只保留阶段、用量、耗时、计数和错误状态。
+- 最多 6 条候选会连同正文发送到 Google 官方 [Decisions API](https://aistudio.google.com/docs/decisions-api)（`POST https://generativelanguage.googleapis.com/v1beta/decisions`，模型 `gemini-decision-2`）。当配置了 `LLM_HARD_MODEL` 时，同一次请求会顺带评估一个 `hard`（`noul`）两档难度问题；无候选上下文的翻译则发一次单问题 `hard` 请求（失败或超时自动降级常规档）。Worker 只接受预先生成的空集、单条或双条组合。
+- 翻译调用 Google 官方 `generateContent` 接口，按**两档 + 长度**自动路由并在遇到 `429 / 503` 时零等待切换下一模型（单实例内存冷却，不额外写入 D1）：
+  - **常规档（Standard）**：`LLM_FAST_MODEL`（默认 `gemma-4-31b-it`，高 RPD、显式设置 `thinkingLevel: "MINIMAL"` 节省 16K TPM）与 `LLM_MODEL`（默认 `gemini-3.1-flash-lite`，250K TPM）视为同质量常规池；按正文 + 选中上下文总长度是否超过 `LLM_SHORT_MAX_CHARS`（默认 `450`）自动分流（短句优先 `gemma-4-31b-it → gemini-3.1-flash-lite → gemini-3.5-flash-lite`，长句优先 `gemini-3.1-flash-lite → gemini-3.5-flash-lite → gemma-4-31b-it`）。
+  - **困难档（Hard，`hard.noul >= DECISION_HARD_THRESHOLD`，默认 `0.65`）**：优先 `LLM_HARD_MODEL`（默认 `gemini-3.5-flash-lite`），遇限流按长度自动降级到常规池（短句先切 `gemma-4-31b-it`，长句先切 `gemini-3.1-flash-lite`）。
+  - 将 `LLM_FAST_MODEL`、`LLM_HARD_MODEL` 留空即可退回纯单模型（`LLM_MODEL`）。
+- 两个接口均通过 `x-goog-api-key` 请求头鉴权，默认指向 `https://generativelanguage.googleapis.com/v1beta`。运行日志只保留阶段、路由档位、命中模型、尝试次数、用量、耗时、计数和错误状态。
 
-默认保留上游的 `PRIMARY_LANG=Thai`、`SECONDARY_LANG=English`。右键翻译时，主语言翻成第二语言，其余语言翻成主语言。可用完整英文语言名修改。`LLM_MODEL` 仅控制翻译模型。
+`PRIMARY_LANG` 与 `SECONDARY_LANG` 控制右键翻译的自动方向（主语言翻成第二语言，其余语言翻成主语言，可用完整英文语言名修改）。
 
 ### 3. 创建 D1 并部署
 
@@ -66,7 +69,7 @@ npx wrangler d1 migrations apply DB --remote
 npx wrangler secret put DISCORD_PUBLIC_KEY
 npx wrangler secret put DISCORD_APP_ID
 npx wrangler secret put DISCORD_BOT_TOKEN
-npx wrangler secret put LLM_API_KEY
+npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put REPLY_SECRET
 npm run deploy
 ```
@@ -84,7 +87,7 @@ npm run deploy
 
 [评测脚本](eval/compare.ts) 内置 8 个合成场景，包括同句不同词义、跨话题、短句和提示注入。默认 `npm run eval` 仅离线验证样本。
 
-配置 OpenRouter 密钥后，`npm run eval -- --live` 会向真实模型发送上述样本并产生 API 费用。默认中英方向，预计 8 次判断与 32 次翻译，另计可能的重试。结果写入被 Git 忽略的 `dist/eval-时间戳/`。先盲评 `blind.json` 中打乱顺序的四份译文，再查看 `key.json`，核对 A 仅正文、B 全候选、C Decision 筛选和 D 人工筛选的对应关系、耗时和模型报告的用量。样本量较小，仅用于初轮检查。
+配置 `GEMINI_API_KEY` 后，`npm run eval -- --live` 会向 Google Gemini 官方 API 发送上述样本并产生 API 费用。默认中英方向，预计 8 次判断与 32 次翻译，另计可能的重试。结果写入被 Git 忽略的 `dist/eval-时间戳/`。先盲评 `blind.json` 中打乱顺序的四份译文，再查看 `key.json`，核对 A 仅正文、B 全候选、C Decision 筛选和 D 人工筛选的对应关系、耗时和模型报告的用量。样本量较小，仅用于初轮检查。
 
 ## License
 

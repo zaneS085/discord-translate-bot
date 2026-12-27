@@ -20,10 +20,17 @@ export function remaining(deadline: number, cap: number): number {
 }
 
 export interface Usage {
-  prompt_tokens?: number;
-  completion_tokens?: number;
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
   input_tokens?: number;
   output_tokens?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
   cost?: number;
 }
 
@@ -31,14 +38,35 @@ export function logUsage(
   stage: "decision" | "translation",
   usage?: Usage,
   report?: (usage: Usage) => void,
+  meta?: Record<string, unknown>,
 ) {
-  if (!usage) return;
-  if (report) return report(usage);
+  if (report) {
+    if (usage) report(usage);
+    return;
+  }
+  if (!usage && !meta) return;
   const number = (v?: number) => (Number.isFinite(v) ? v : undefined);
+  const thoughtsTokens = number(usage?.thoughtsTokenCount);
   console.log({
     stage,
-    inputTokens: number(usage.prompt_tokens ?? usage.input_tokens),
-    outputTokens: number(usage.completion_tokens ?? usage.output_tokens),
-    cost: number(usage.cost),
+    ...meta,
+    ...(usage && {
+      inputTokens: number(
+        usage.promptTokenCount ??
+          usage.total_input_tokens ??
+          usage.totalInputTokens ??
+          usage.input_tokens ??
+          usage.prompt_tokens,
+      ),
+      outputTokens: number(
+        usage.candidatesTokenCount ??
+          usage.total_output_tokens ??
+          usage.totalOutputTokens ??
+          usage.output_tokens ??
+          usage.completion_tokens,
+      ),
+      ...(thoughtsTokens !== undefined && { thoughtsTokens }),
+      ...(number(usage.cost) !== undefined && { cost: number(usage.cost) }),
+    }),
   });
 }
