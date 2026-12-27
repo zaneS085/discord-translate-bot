@@ -333,12 +333,13 @@ describe("translate()", () => {
     expect(sent.systemInstruction.parts[0].text).toContain("already in Spanish");
   });
 
-  it("translateTo uses an explicit target instruction", async () => {
+  it("translateTo uses an explicit target instruction and requires translating mixed source languages", async () => {
     const m = mockGemini();
     await translateTo("สวัสดี", "English", cfg);
     const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
     expect(sent.systemInstruction.parts[0].text).toContain("into English");
     expect(sent.systemInstruction.parts[0].text).not.toContain("detect the source language");
+    expect(sent.systemInstruction.parts[0].text).toContain("mixes multiple source languages");
   });
 
   it("filters thought parts and rejects truncated MAX_TOKENS output", async () => {
