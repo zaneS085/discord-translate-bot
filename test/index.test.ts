@@ -302,7 +302,7 @@ describe("interaction routing", () => {
 describe("translate()", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    resetModelCooldowns(0);
+    resetModelCooldowns();
   });
 
   function mockGemini(text = "  out  ") {
@@ -434,7 +434,7 @@ describe("translate()", () => {
     expect(sent.generationConfig.thinkingConfig).toBeUndefined();
   });
 
-  it("round-robins translation keys, fails over same-model first on 429, and isolates cooldown per (key, model)", async () => {
+  it("sticks to Key 1 first, fails over to Key 1's other model on 429, then moves to Key 2 once Key 1 is exhausted", async () => {
     const balancedCfg: LlmConfig = {
       baseUrl: "https://llm.example/v1beta",
       model: "gemini-3.1-flash-lite",
@@ -450,20 +450,18 @@ describe("translate()", () => {
       return new Response(geminiBody("ok"), { status: 200 });
     });
 
-    // Standard calls round-robin across k1 -> k2 -> k3 -> k1 on gemini-3.1-flash-lite
-    for (let i = 0; i < 4; i++) {
-      expect(await translateTo("hi", "Chinese", balancedCfg, { hard: false })).toBe("ok");
-    }
+    // Normal calls stay sticky on k1 (standard -> 3.1, hard -> 3.5) without touching k2/k3
+    expect(await translateTo("hi 1", "Chinese", balancedCfg, { hard: false })).toBe("ok");
+    expect(await translateTo("hi 2", "Chinese", balancedCfg, { hard: false })).toBe("ok");
+    expect(await translateTo("hard 1", "Chinese", balancedCfg, { hard: true })).toBe("ok");
     expect(seen).toEqual([
       { model: "gemini-3.1-flash-lite", key: "k1" },
-      { model: "gemini-3.1-flash-lite", key: "k2" },
-      { model: "gemini-3.1-flash-lite", key: "k3" },
       { model: "gemini-3.1-flash-lite", key: "k1" },
+      { model: "gemini-3.5-flash-lite", key: "k1" },
     ]);
 
-    // Now test 429 on (k2, 3.1): fails over to (k3, 3.1) FIRST (same model on next key),
-    // and leaves (k2, 3.5) completely unaffected for hard requests!
-    resetModelCooldowns(0);
+    // When (k1, 3.1) hits 429 -> immediately switches to (k1, 3.5) on the SAME key first!
+    resetModelCooldowns();
     seen.length = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       const model = new URL(String(url)).pathname.split("/models/")[1].replace(":generateContent", "");
@@ -475,20 +473,19 @@ describe("translate()", () => {
       return new Response(geminiBody("ok"), { status: 200 });
     });
 
-    // Standard call: (k1, 3.1) 429 -> immediately switches to (k2, 3.1)
     expect(await translateTo("hi", "Chinese", balancedCfg, { hard: false })).toBe("ok");
     expect(seen).toEqual([
       { model: "gemini-3.1-flash-lite", key: "k1" },
-      { model: "gemini-3.1-flash-lite", key: "k2" },
+      { model: "gemini-3.5-flash-lite", key: "k1" },
     ]);
 
-    // Hard call: k1 is NOT cooled for 3.5, so (k1, 3.5) succeeds immediately!
+    // Next standard call skips cooled (k1, 3.1) and uses remaining (k1, 3.5) before touching k2!
     seen.length = 0;
-    expect(await translateTo("sarcastic", "Chinese", balancedCfg, { hard: true })).toBe("ok");
+    expect(await translateTo("hi again", "Chinese", balancedCfg, { hard: false })).toBe("ok");
     expect(seen).toEqual([{ model: "gemini-3.5-flash-lite", key: "k1" }]);
   });
 
-  it("falls back to the secondary model only after all keys fail on the preferred model", async () => {
+  it("moves to Key 2 only after both models on Key 1 hit 429", async () => {
     const balancedCfg: LlmConfig = {
       baseUrl: "https://llm.example/v1beta",
       model: "gemini-3.1-flash-lite",
@@ -501,20 +498,21 @@ describe("translate()", () => {
       const model = new URL(String(url)).pathname.split("/models/")[1].replace(":generateContent", "");
       const key = String((init?.headers as Record<string, string>)["x-goog-api-key"]);
       seen.push({ model, key });
-      if (model === "gemini-3.5-flash-lite") return new Response("quota", { status: 429 });
+      if (key === "k1") return new Response("quota", { status: 429 });
       return new Response(geminiBody("译文"), { status: 200 });
     });
 
+    // Hard request: tries (k1, 3.5) -> (k1, 3.1) -> (k2, 3.5)
     expect(await translateTo("hard text", "Chinese", balancedCfg, { hard: true })).toBe("译文");
     expect(seen).toEqual([
       { model: "gemini-3.5-flash-lite", key: "k1" },
-      { model: "gemini-3.5-flash-lite", key: "k2" },
       { model: "gemini-3.1-flash-lite", key: "k1" },
+      { model: "gemini-3.5-flash-lite", key: "k2" },
     ]);
 
-    // Next hard call skips both cooled 3.5 keys and goes directly to 3.1!
+    // Subsequent standard call skips both cooled models on k1 and starts directly on (k2, 3.1)!
     seen.length = 0;
-    expect(await translateTo("hard text 2", "Chinese", balancedCfg, { hard: true })).toBe("译文");
+    expect(await translateTo("normal text", "Chinese", balancedCfg, { hard: false })).toBe("译文");
     expect(seen).toEqual([{ model: "gemini-3.1-flash-lite", key: "k2" }]);
   });
 
@@ -533,8 +531,8 @@ describe("translate()", () => {
     ).rejects.toThrow("LLM 401");
     expect(spy).toHaveBeenCalledOnce();
 
-    // Multi-key pool: k1 returns 401 -> skips k1 completely and succeeds on k2
-    resetModelCooldowns(0);
+    // Multi-key pool: bad-k1 returns 401 -> skips BOTH models of bad-k1 immediately and succeeds on good-k2
+    resetModelCooldowns();
     const seen: { model: string; key: string }[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       const model = new URL(String(url)).pathname.split("/models/")[1].replace(":generateContent", "");

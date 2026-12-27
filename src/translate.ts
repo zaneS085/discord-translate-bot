@@ -18,7 +18,7 @@ export interface LlmConfig {
   hardModel?: string; // Hard precision model (e.g. gemini-3.5-flash-lite)
   hardThreshold?: number; // Decision P(hard) threshold (default: 0.65)
   apiKey: string; // Fixed single key for Decision API and single-key fallback
-  apiKeys?: string[]; // Translation key pool for round-robin load balancing
+  apiKeys?: string[]; // Translation key pool ordered by key-first failover priority
   deadline?: number;
   report?: (usage: Usage) => void;
 }
@@ -110,14 +110,10 @@ interface CooldownEntry {
 
 const targetCooldowns = new Map<string, CooldownEntry>();
 const badKeyCooldowns = new Map<string, number>();
-const rrCursors = new Map<string, number>();
-let cursorSeed: number | undefined;
 
-export function resetModelCooldowns(seed?: number) {
+export function resetModelCooldowns() {
   targetCooldowns.clear();
   badKeyCooldowns.clear();
-  rrCursors.clear();
-  cursorSeed = seed;
 }
 
 function targetKey(apiKey: string, model: string): string {
@@ -129,27 +125,11 @@ function getTranslationKeys(cfg: LlmConfig): string[] {
   return pool;
 }
 
-function rotatedKeyIndices(model: string, count: number): number[] {
-  if (count <= 1) return count === 1 ? [0] : [];
-  let cursor = rrCursors.get(model);
-  if (cursor === undefined) {
-    cursor = cursorSeed !== undefined ? cursorSeed % count : Math.floor(Math.random() * count);
-    rrCursors.set(model, cursor);
-  } else {
-    cursor = cursor % count;
-  }
-  const order: number[] = [];
-  for (let offset = 0; offset < count; offset++) {
-    order.push((cursor + offset) % count);
-  }
-  return order;
-}
-
 /**
- * Plan ordered (key, model) attempts for translation:
- * 1. Ready keys on the preferred model (round-robin rotated per model)
- * 2. Ready keys on the fallback model (round-robin rotated per model)
- * 3. Cooling (key, model) targets ordered by soonest recovery as last-resort fallback
+ * Plan ordered (key, model) attempts with key-first (fill-first) priority:
+ * 1. Ready targets grouped by key order (Key 0: preferred -> fallback model, then Key 1, ...)
+ *    so a single project's full quota is used before touching the next key.
+ * 2. Cooling (key, model) targets ordered by soonest recovery as last-resort fallback.
  * Bad-auth keys (401/403) are excluded while cooling unless every key is marked bad.
  */
 export function buildTranslationTargets(
@@ -165,21 +145,21 @@ export function buildTranslationTargets(
   const cooling: { target: TranslationTarget; until: number }[] = [];
   const authBlocked: { target: TranslationTarget; until: number }[] = [];
 
-  for (const model of models) {
-    const indices = rotatedKeyIndices(model, keys.length);
-    for (const keyIndex of indices) {
-      const apiKey = keys[keyIndex];
-      const target: TranslationTarget = { model, apiKey, keyIndex };
-
-      const badUntil = badKeyCooldowns.get(apiKey);
-      if (badUntil !== undefined) {
-        if (badUntil > now) {
-          authBlocked.push({ target, until: badUntil });
-          continue;
+  for (let keyIndex = 0; keyIndex < keys.length; keyIndex++) {
+    const apiKey = keys[keyIndex];
+    const badUntil = badKeyCooldowns.get(apiKey);
+    if (badUntil !== undefined) {
+      if (badUntil > now) {
+        for (const model of models) {
+          authBlocked.push({ target: { model, apiKey, keyIndex }, until: badUntil });
         }
-        badKeyCooldowns.delete(apiKey);
+        continue;
       }
+      badKeyCooldowns.delete(apiKey);
+    }
 
+    for (const model of models) {
+      const target: TranslationTarget = { model, apiKey, keyIndex };
       const entry = targetCooldowns.get(targetKey(apiKey, model));
       if (entry && entry.until > now) {
         cooling.push({ target, until: entry.until });
@@ -332,7 +312,7 @@ interface GeminiResponse {
 }
 
 /**
- * Call the Gemini API across the round-robin (key, model) plan within a shared time budget.
+ * Call the Gemini API across the key-first (key, model) failover plan within a shared time budget.
  * Multi-target plans fail over immediately on 429/503/5xx/network errors (and per-key 401/403
  * when multiple keys are configured); single-target configs retain a single transient retry.
  */
@@ -344,8 +324,7 @@ async function chat(
 ): Promise<string> {
   const targets = buildTranslationTargets(cfg, { hard: route.hard });
   if (!targets.length) throw new Error("Missing GEMINI_API_KEY");
-  const keyCount = getTranslationKeys(cfg).length;
-  const multiKey = keyCount > 1;
+  const multiKey = getTranslationKeys(cfg).length > 1;
   const multiTarget = targets.length > 1;
   const end = Math.min(cfg.deadline ?? Infinity, Date.now() + 18_000);
   const body = JSON.stringify({
@@ -357,7 +336,6 @@ async function chat(
 
   for (let i = 0; i < targets.length; i++) {
     const { model, apiKey, keyIndex } = targets[i];
-    if (multiKey) rrCursors.set(model, (keyIndex + 1) % keyCount);
     const hasNext = i < targets.length - 1;
     const url = `${cfg.baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
 

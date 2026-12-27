@@ -50,10 +50,10 @@ npx wrangler deploy --dry-run --outdir dist
 
 - 每次只读取目标消息之前的 8 条和必要时的一条直接引用。普通候选限 10 分钟内。引用可更早。每条候选最多 240 个 Unicode 码点。
 - 最多 6 条候选会连同正文发送到 Google 官方 [Decisions API](https://aistudio.google.com/docs/decisions-api)（`POST https://generativelanguage.googleapis.com/v1beta/decisions`，模型 `gemini-decision-2`）。当配置了 `LLM_HARD_MODEL` 时，同一次请求会顺带评估一个 `hard`（`noul`）两档难度问题；无候选上下文的翻译则发一次单问题 `hard` 请求（失败或超时自动降级常规档）。Worker 只接受预先生成的空集、单条或双条组合。
-- 翻译调用 Google 官方 `generateContent` 接口，按**两档模型 + 多 Key 轮询负载均衡**执行，遇 `429 / 503` 零等待切换（纯内存冷却，0 D1 写入）：
+- 翻译调用 Google 官方 `generateContent` 接口，按**优先同 Key（吃满单 Key 两模型再切下一个 Key）**执行，遇 `429 / 503` 零等待切换（纯内存冷却，0 D1 写入）：
   - **常规档（Standard）**：`LLM_MODEL`（默认 `gemini-3.1-flash-lite`），困难档为兜底。
   - **困难档（Hard，`hard.noul >= DECISION_HARD_THRESHOLD`，默认 `0.65`）**：`LLM_HARD_MODEL`（默认 `gemini-3.5-flash-lite`），常规档为兜底；将 `LLM_HARD_MODEL` 留空即可退回纯单模型。
-  - **多 Key 负载均衡（仅翻译模型）**：配置多个密钥（在 `GEMINI_API_KEY` 或 `GEMINI_API_KEYS` 中用英文逗号分隔）时，每个模型独立随机起点轮询，并按 `(key, model)` 维度隔离冷却——优先切换**同模型的下一个可用 Key**，仅当同模型所有 Key 均受限时才切到另一模型；某个 Key 返回 `401/403` 时自动隔离该 Key，不连累其余 Key。Decision 始终固定使用单个密钥（`GEMINI_DECISION_API_KEY` 或第一个 Key），不做负载均衡。
+  - **多 Key 顺序粘性切链（仅翻译模型）**：配置多个密钥（在 `GEMINI_API_KEY` 或 `GEMINI_API_KEYS` 中用英文逗号分隔）时，按顺序优先使用第 1 个 Key；当前模型撞 `429/503` 后先切**同 Key 的另一模型**，直到该 Key 的两个模型都冷却后才切到下一个 Key（平时只动一个项目，降低多项目并发风控风险）；某个 Key 返回 `401/403` 时自动隔离该 Key，不连累其余 Key。Decision 始终固定使用单个密钥（`GEMINI_DECISION_API_KEY` 或第一个 Key），不做负载均衡。
 - 两个接口均通过 `x-goog-api-key` 请求头鉴权，默认指向 `https://generativelanguage.googleapis.com/v1beta`。运行日志只保留阶段、路由档位、命中模型、Key 序号（不记密钥本身）、尝试次数、用量、耗时、计数和错误状态。
 
 `PRIMARY_LANG` 与 `SECONDARY_LANG` 控制右键翻译的自动方向（主语言翻成第二语言，其余语言翻成主语言，可用完整英文语言名修改）。

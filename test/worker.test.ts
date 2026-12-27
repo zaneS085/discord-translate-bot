@@ -192,8 +192,7 @@ it("load-balances translations across multiple API keys with two-tier routing wh
   const attempts: { path: string; key: string }[] = [];
   let sent: any;
   let nextHard = 0.2;
-  let rateLimit35Mode: "none" | "first-only" | "all" = "none";
-  let hard35RateLimited = false;
+  let rateLimitKeyA: "none" | "35-only" | "all" = "none";
 
   const mf = new Miniflare({
     script,
@@ -249,10 +248,9 @@ it("load-balances translations across multiple API keys with two-tier routing wh
       if (url.pathname.endsWith(":generateContent")) {
         const key = req.headers.get("x-goog-api-key") ?? "";
         attempts.push({ path: url.pathname, key });
-        if (url.pathname.includes("gemini-3.5-flash-lite")) {
-          if (rateLimit35Mode === "all") return new LocalResponse("quota", { status: 429 });
-          if (rateLimit35Mode === "first-only" && !hard35RateLimited) {
-            hard35RateLimited = true;
+        if (key === "key-a") {
+          if (rateLimitKeyA === "all") return new LocalResponse("quota", { status: 429 });
+          if (rateLimitKeyA === "35-only" && url.pathname.includes("gemini-3.5-flash-lite")) {
             return new LocalResponse("quota", { status: 429 });
           }
         }
@@ -325,32 +323,33 @@ it("load-balances translations across multiple API keys with two-tier routing wh
       .prepare("INSERT INTO user_prefs (user_id, primary_lang, updated_at) VALUES ('33', 'Chinese', unixepoch())")
       .run();
 
-    // 1) Two standard calls rotate across both keys on gemini-3.1-flash-lite
+    // 1) Two normal calls stay sticky on key-a without touching key-b
     nextHard = 0.2;
     expect((await invoke("101", "Okay.")).content).toBe("好译文");
     expect((await invoke("102", "Sure.")).content).toBe("好译文");
-    expect(attempts.map((a) => a.path)).toEqual([
-      "/v1beta/models/gemini-3.1-flash-lite:generateContent",
-      "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+    expect(attempts).toEqual([
+      { path: "/v1beta/models/gemini-3.1-flash-lite:generateContent", key: "key-a" },
+      { path: "/v1beta/models/gemini-3.1-flash-lite:generateContent", key: "key-a" },
     ]);
-    expect(new Set(attempts.map((a) => a.key))).toEqual(new Set(["key-a", "key-b"]));
 
-    // 2) Hard call hits 429 on first 3.5 key -> fails over to second key on SAME model (gemini-3.5-flash-lite)
+    // 2) Hard call hits 429 on (key-a, 3.5) -> tries (key-a, 3.1) on the SAME key first!
     attempts.length = 0;
     nextHard = 0.91;
-    rateLimit35Mode = "first-only";
+    rateLimitKeyA = "35-only";
     await invoke("103", "Great. Just great.");
-    expect(attempts.map((a) => a.path)).toEqual([
-      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
-      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+    expect(attempts).toEqual([
+      { path: "/v1beta/models/gemini-3.5-flash-lite:generateContent", key: "key-a" },
+      { path: "/v1beta/models/gemini-3.1-flash-lite:generateContent", key: "key-a" },
     ]);
-    expect(new Set(attempts.map((a) => a.key))).toEqual(new Set(["key-a", "key-b"]));
 
-    // 3) All keys hit 429 on 3.5 -> falls back to gemini-3.1-flash-lite
+    // 3) Once both models on key-a are limited -> spills over to key-b!
     attempts.length = 0;
-    rateLimit35Mode = "all";
+    rateLimitKeyA = "all";
     await invoke("104", "Another sarcastic remark.");
-    expect(attempts.at(-1)?.path).toBe("/v1beta/models/gemini-3.1-flash-lite:generateContent");
+    expect(attempts).toEqual([
+      { path: "/v1beta/models/gemini-3.1-flash-lite:generateContent", key: "key-a" },
+      { path: "/v1beta/models/gemini-3.5-flash-lite:generateContent", key: "key-b" },
+    ]);
 
     // Decision always stayed on the single fixed key without load balancing.
     expect(decisions).toHaveLength(4);
