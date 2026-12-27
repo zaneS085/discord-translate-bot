@@ -311,7 +311,7 @@ describe("translate()", () => {
       .mockResolvedValue(new Response(geminiBody(text), { status: 200 }));
   }
 
-  it("translateAuto builds a primary/secondary detect instruction", async () => {
+  it("translateAuto translates directly into primary language without flipping to secondary", async () => {
     const m = mockGemini();
     const out = await translateAuto("hello", langs, cfg);
     expect(out).toBe("out");
@@ -320,16 +320,17 @@ describe("translate()", () => {
     expect((init as RequestInit).headers).toMatchObject({ "x-goog-api-key": "key" });
     const sent = JSON.parse((init as RequestInit).body as string);
     expect(sent.systemInstruction.parts[0].text).toContain("into Thai");
-    expect(sent.systemInstruction.parts[0].text).toContain("source language is Thai");
+    expect(sent.systemInstruction.parts[0].text).not.toContain("into English");
     expect(sent.contents[0].parts[0].text).toBe("hello");
   });
 
-  it("translateAuto honors a custom language pair", async () => {
+  it("translateAuto honors a custom language pair and preserves parts already in target", async () => {
     const m = mockGemini();
     await translateAuto("hola", { primary: "Spanish", secondary: "English" }, cfg);
     const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
-    expect(sent.systemInstruction.parts[0].text).toContain("source language is Spanish");
     expect(sent.systemInstruction.parts[0].text).toContain("into Spanish");
+    expect(sent.systemInstruction.parts[0].text).not.toContain("into English");
+    expect(sent.systemInstruction.parts[0].text).toContain("already in Spanish");
   });
 
   it("translateTo uses an explicit target instruction", async () => {
@@ -1049,10 +1050,12 @@ describe("first-time user language onboarding", () => {
     await ctx3.settle();
     expect(await readUserLang(env.DB, "777")).toBe("Chinese");
     expect(patches[0].components).toEqual([]);
-    expect(patches[0].content).toContain("Chinese");
-    expect(patches[0].content).toContain("English");
+    expect(patches[0].content).toContain("直接翻译为 **Chinese**");
+    expect(patches[0].content).not.toContain("消息翻为");
+    expect(patches[0].content).toContain("Translate a reply");
+    expect(patches[0].content).toContain("默认翻译为 **English**");
 
-    // 4) Subsequent right-click Translate -> uses Chinese as primary (any foreign -> Chinese)
+    // 4) Subsequent right-click Translate -> always translates directly into Chinese (no flip to English)
     llmSystems.length = 0;
     const ctx4 = makeCtx();
     await worker.fetch(
@@ -1070,9 +1073,8 @@ describe("first-time user language onboarding", () => {
       ctx4.ctx,
     );
     await ctx4.settle();
-    expect(llmSystems[0]).toContain("source language is Chinese");
-    expect(llmSystems[0]).toContain("into English");
     expect(llmSystems[0]).toContain("into Chinese");
+    expect(llmSystems[0]).not.toContain("into English");
 
     // 5) Subsequent /translate without target -> defaults to English!
     llmSystems.length = 0;
@@ -1092,6 +1094,50 @@ describe("first-time user language onboarding", () => {
     );
     await ctx5.settle();
     expect(llmSystems[0]).toContain("into English");
+
+    // 6) An English-preferring user: right-click Translate goes straight to English (no flip),
+    //    while /translate without target defaults to server PRIMARY_LANG (Chinese).
+    const enUser = { member: { user: { id: "779" } } };
+    await saveUserLang(env.DB, "779", "English");
+    llmSystems.length = 0;
+    const ctx6 = makeCtx();
+    await worker.fetch(
+      post({
+        ...enUser,
+        type: 2,
+        data: {
+          type: 3,
+          name: "Translate",
+          target_id: "m3",
+          resolved: {
+            messages: { m3: { id: "m3", channel_id: "22", content: "Hi\n大家都欢迎下这位" } },
+          },
+        },
+      }),
+      { ...env, PRIMARY_LANG: "Chinese" },
+      ctx6.ctx,
+    );
+    await ctx6.settle();
+    expect(llmSystems[0]).toContain("into English");
+    expect(llmSystems[0]).not.toContain("into Chinese");
+
+    llmSystems.length = 0;
+    const ctx7 = makeCtx();
+    await worker.fetch(
+      post({
+        ...enUser,
+        type: 2,
+        data: {
+          type: 1,
+          name: "translate",
+          options: [{ name: "text", value: "Nice to meet you" }],
+        },
+      }),
+      { ...env, PRIMARY_LANG: "Chinese" },
+      ctx7.ctx,
+    );
+    await ctx7.settle();
+    expect(llmSystems[0]).toContain("into Chinese");
   });
 
   it("supports custom language modal, /language command, and open_lang button", async () => {

@@ -77,7 +77,7 @@ const NO_TEXT = "⚠️ No text to translate.";
 const FAILED = "⚠️ Translation failed, try again.";
 const ONBOARDING_PROMPT =
   "🌐 **首次使用请先选择你的偏好语言**\n" +
-  "设置后，右键 **Translate** 会把别人发的任何语言自动翻译成你的偏好语言；**`/translate`** 未指定目标语言时默认翻译为 **English**（英语用户默认翻为中文）。";
+  "设置后，右键 **Translate** 会直接翻译成你的偏好语言；点击 **✍️ Translate a reply** 默认回复为原消息对应的语言；**`/translate`** 未指定目标语言时默认翻译为 **English**（英语用户默认翻为中文）。";
 
 interface MessageBody {
   content: string;
@@ -261,7 +261,8 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
     return {
       content:
         `✅ 已设置偏好语言：**${languageLabel(clean)}**\n` +
-        `• 右键 **Translate**：其他语言自动翻译为 **${langs.primary}**（${langs.primary} 消息翻为 **${langs.secondary}**）\n` +
+        `• 右键 **Translate**：直接翻译为 **${langs.primary}**\n` +
+        `• **✍️ Translate a reply**：默认翻译为原消息对应的语言\n` +
         `• **\`/translate\`**：未指定目标语言时默认翻译为 **${langs.secondary}**\n\n` +
         `现在可以重新发起翻译；随时可点击译文下方的 **🌐 Language** 按钮或使用 **\`/language\`** 修改。`,
       components: [],
@@ -363,7 +364,7 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
     route = await routeDifficulty(
       {
         text,
-        direction: `If current.text is in ${langs.primary}, translate into ${langs.secondary}, otherwise into ${langs.primary}.`,
+        direction: `Translate current.text into ${langs.primary}.`,
       },
       cfg,
     );

@@ -2,9 +2,9 @@
 
 Cloudflare Worker 接收服务器内的 Discord 交互。用户主动触发翻译，只有调用者可见。Bot 不监听全部消息，不需要常驻 Gateway。
 
-- **首次使用强制选择偏好语言**。新用户第一次点击 **Translate** 或使用 **`/translate`** 时，会先弹出私密语言选择器（支持常见 16 种语言及自定义语言输入），保存到 D1 的 `user_prefs` 表。设置后，右键翻译任何其他语言都会自动翻译为你的偏好语言（同语种则翻为第二语言，默认 English）；`/translate` 不填目标语言时默认翻为 English（英语用户默认翻为服务器主语言）。随时可通过译文下的 **🌐 Language** 按钮或 **`/language`** 命令修改。
-- **右键消息 → Apps → Translate**。按正文判断翻译方向。启用上下文的频道由 Gemini Decision 2 在单次请求中同时完成上下文筛选和两档难度判断；未启用上下文时仅做轻量化难度判断，自动路由到常规档（Gemini 3.1 Flash Lite）或困难档（Gemini 3.5 Flash Lite）。
-- **Translate a reply**。点击按钮后可以编辑或清空原文，填写回复草稿。目标语言留空时沿用原文语言。两者都为空时需指定语言。
+- **首次使用强制选择偏好语言**。新用户第一次点击 **Translate** 或使用 **`/translate`** 时，会先弹出私密语言选择器（支持常见 16 种语言及自定义语言输入），保存到 D1 的 `user_prefs` 表。设置后，右键 **Translate** 会直接翻译成你的偏好语言（保留已是该语言的部分，不再双向翻转）；点击 **✍️ Translate a reply** 默认回复为原消息对应的语言；`/translate` 不填目标语言时默认翻为 English（英语用户默认翻为服务器主语言 Chinese）。随时可通过译文下的 **🌐 Language** 按钮或 **`/language`** 命令修改。
+- **右键消息 → Apps → Translate**。直接将整条消息翻译为用户的偏好语言。启用上下文的频道由 Gemini Decision 2 在单次请求中同时完成上下文筛选和两档难度判断；未启用上下文时仅做轻量化难度判断，自动路由到常规档（Gemini 3.1 Flash Lite）或困难档（Gemini 3.5 Flash Lite）。
+- **Translate a reply**。点击按钮后可以编辑或清空原文，填写回复草稿。目标语言留空时自动翻译为原消息对应的语言（混合语言时优先选择非回复方语言）。两者都为空时需指定语言。
 - **`/translate text:… target:…`**。直接翻译草稿，未填 `target` 时默认译为 English（英语用户默认翻为服务器主语言）。不会附带频道历史。
 - **`/language [lang:…]`**。查看或修改个人偏好语言。
 
@@ -56,7 +56,7 @@ npx wrangler deploy --dry-run --outdir dist
   - **多 Key 顺序粘性切链（仅翻译模型）**：配置多个密钥（在 `GEMINI_API_KEY` 或 `GEMINI_API_KEYS` 中用英文逗号分隔）时，按顺序优先使用第 1 个 Key；当前模型撞 `429/503` 后先切**同 Key 的另一模型**，直到该 Key 的两个模型都冷却后才切到下一个 Key（平时只动一个项目，降低多项目并发风控风险）；某个 Key 返回 `401/403` 时自动隔离该 Key，不连累其余 Key。Decision 始终固定使用单个密钥（`GEMINI_DECISION_API_KEY` 或第一个 Key），不做负载均衡。
 - 两个接口均通过 `x-goog-api-key` 请求头鉴权，默认指向 `https://generativelanguage.googleapis.com/v1beta`。运行日志只保留阶段、路由档位、命中模型、Key 序号（不记密钥本身）、尝试次数、用量、耗时、计数和错误状态。
 
-`PRIMARY_LANG` 与 `SECONDARY_LANG` 控制右键翻译的自动方向（主语言翻成第二语言，其余语言翻成主语言，可用完整英文语言名修改）。
+`PRIMARY_LANG` 与 `SECONDARY_LANG` 用作默认兜底语言，以及 `/translate` 未指定目标语言时的默认目标（非英语用户默认 `SECONDARY_LANG`，英语用户默认 `PRIMARY_LANG`）。
 
 ### 3. 创建 D1 并部署
 

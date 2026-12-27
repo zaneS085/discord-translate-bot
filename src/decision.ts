@@ -136,7 +136,7 @@ export async function decide(
   );
   const input = JSON.stringify({
     ...state,
-    direction: `If current.text is in ${languages.primary}, translate into ${languages.secondary}, otherwise into ${languages.primary}.`,
+    direction: `Translate current.text into ${languages.primary}.`,
   });
   const includeHard = needsDifficultyRouting(cfg);
   const questions: Record<string, unknown> = {
