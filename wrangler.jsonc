@@ -4,25 +4,26 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-06-12",
   "compatibility_flags": ["nodejs_compat"],
-  // Non-secret provider config. Swap to any OpenAI-compatible endpoint here
-  // (OpenAI, Groq, Together, local Ollama, ...). The API key is a secret:
-  // `wrangler secret put LLM_API_KEY`.
   "vars": {
     "LLM_BASE_URL": "https://openrouter.ai/api/v1",
-    "LLM_MODEL": "anthropic/claude-haiku-4.5",
-    // Language pair for the context-menu "Translate": any source → PRIMARY_LANG;
-    // a PRIMARY_LANG message flips to SECONDARY_LANG. Use full English names.
+    "LLM_MODEL": "google/gemini-3.1-flash-lite",
     "PRIMARY_LANG": "Thai",
-    "SECONDARY_LANG": "English"
+    "SECONDARY_LANG": "English",
+    // Exact guild_id:channel_id pairs separated by commas. An empty list disables history.
+    "CONTEXT_CHANNELS": "",
+    // UTC. Set to 0 to disable the strict counter and its extra D1 write.
+    "GUILD_DAILY_LIMIT": "10000"
   },
-  // Stores the original message behind a "translate a reply" button so the
-  // result message itself stays translation-only. Create with
-  // `wrangler kv namespace create REPLY_CTX` and paste the printed id here.
-  "kv_namespaces": [
-    { "binding": "REPLY_CTX", "id": "de6fec3120474db8968bae978097741f" }
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "discord-translate",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
   ],
-  "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1
-  }
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "ratelimits": [
+    { "name": "USER_LIMIT", "namespace_id": "61734", "simple": { "limit": 3, "period": 10 } }
+  ],
+  "observability": { "enabled": true, "head_sampling_rate": 1 }
 }

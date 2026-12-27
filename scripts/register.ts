@@ -1,5 +1,3 @@
-// One-time registration of the bot's global commands as USER-installable.
-// Run: npm run register   (reads .dev.vars or process.env)
 import { existsSync, readFileSync } from "node:fs";
 
 // Load .dev.vars (KEY=value lines) into process.env if present.
@@ -19,45 +17,47 @@ if (!APP_ID || !TOKEN) {
   process.exit(1);
 }
 
-// integration_types: [1] = USER_INSTALL only
-// contexts: [0,1,2] = GUILD, BOT_DM, PRIVATE_CHANNEL (everywhere)
+const global = process.argv.includes("--global");
+const guild = process.env.DISCORD_TEST_GUILD_ID;
+if (!global && !/^\d+$/.test(guild ?? "")) {
+  console.error("Set DISCORD_TEST_GUILD_ID for testing or pass --global explicitly.");
+  process.exit(1);
+}
+const scope = global ? { integration_types: [0], contexts: [0] } : {};
 const commands = [
-  {
-    name: "Translate",
-    type: 3, // MESSAGE context menu
-    integration_types: [1],
-    contexts: [0, 1, 2],
-  },
+  { name: "Translate", type: 3, ...scope },
   {
     name: "translate",
-    type: 1, // CHAT_INPUT slash
+    type: 1,
     description: "Translate text into a target language",
     options: [
-      { name: "text", description: "Text to translate", type: 3, required: true },
-      {
-        name: "target",
-        description: "Target language, e.g. English, Spanish (blank = default)",
-        type: 3,
-        required: false,
-      },
+      { name: "text", description: "Text to translate", type: 3, required: true, max_length: 4000 },
+      { name: "target", description: "Target language", type: 3, required: false, max_length: 30 },
     ],
-    integration_types: [1],
-    contexts: [0, 1, 2],
+    ...scope,
   },
 ];
 
-const res = await fetch(`https://discord.com/api/v10/applications/${APP_ID}/commands`, {
-  method: "PUT", // bulk overwrite all global commands
-  headers: { Authorization: `Bot ${TOKEN}`, "Content-Type": "application/json" },
-  body: JSON.stringify(commands),
-});
-
-console.log("HTTP", res.status);
-console.log(await res.text());
-
-if (res.ok) {
-  console.log("\nInstall to your account (user-install):");
-  console.log(
-    `https://discord.com/oauth2/authorize?client_id=${APP_ID}&integration_type=1&scope=applications.commands`,
-  );
+const url = new URL("https://discord.com/oauth2/authorize");
+url.search = new URLSearchParams({
+  client_id: APP_ID,
+  integration_type: "0",
+  scope: "bot applications.commands",
+  permissions: String((1 << 10) | (1 << 16)), // VIEW_CHANNEL + READ_MESSAGE_HISTORY
+  ...(!global && guild ? { guild_id: guild } : {}),
+}).toString();
+console.log("Guild installation URL", url.href);
+if (!process.argv.includes("--link-only")) {
+  const root = `https://discord.com/api/v10/applications/${APP_ID}`;
+  const path = global ? "/commands" : `/guilds/${guild}/commands`;
+  // Discord upserts a same-name, same-type command without deleting unrelated commands.
+  for (const command of commands) {
+    const res = await fetch(root + path, {
+      method: "POST",
+      headers: { Authorization: `Bot ${TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify(command),
+    });
+    if (!res.ok) throw new Error(`Could not register ${command.name} (HTTP ${res.status})`);
+    console.log("Registered", command.name, global ? "globally" : "in the test guild");
+  }
 }

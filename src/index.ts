@@ -12,45 +12,38 @@ import {
   resolveLangConfig,
 } from "./translate";
 
-export interface Env {
+import {
+  collectHistory,
+  isGuildInteraction,
+  type GuildInteraction,
+  type HistoryConfig,
+} from "./discord";
+import { selectedContext, protectText, redactReferences, type Message } from "./context";
+import { decide } from "./decision";
+import { bounded, remaining } from "./runtime";
+import { cleanup, readReply, saveReply, reserveTranslation, type Storage } from "./storage";
+
+export interface Env extends Storage, HistoryConfig {
   DISCORD_PUBLIC_KEY: string;
-  DISCORD_APP_ID: string;
   LLM_API_KEY: string;
-  // Holds the original message behind a reply button, keyed by a random id, so
-  // the result message stays translation-only (no quoted original eating the
-  // 2000-char budget).
-  REPLY_CTX: KVNamespace;
-  // Optional provider config (defaults: OpenRouter + claude-haiku-4.5).
   LLM_BASE_URL?: string;
   LLM_MODEL?: string;
-  // Optional language pair (defaults: Thai / English).
   PRIMARY_LANG?: string;
   SECONDARY_LANG?: string;
+  USER_LIMIT: RateLimit;
+  GUILD_DAILY_LIMIT: string;
 }
 
-// Application command types (Discord)
 const CMD_CHAT_INPUT = 1;
 const CMD_MESSAGE = 3;
-
-// Component types (Discord)
 const C_ACTION_ROW = 1;
 const C_BUTTON = 2;
 const C_TEXT_INPUT = 4;
 const C_TEXT_DISPLAY = 10;
 const C_LABEL = 18;
-
-// Custom ids for the reply flow
-const REPLY_BUTTON = "open_reply"; // followed by ":<kv-key>"
+const REPLY_BUTTON = "open_reply";
 const REPLY_MODAL = "replymodal";
-
-// Reply context lives in KV this long — comfortably past the 15-minute
-// interaction-token window, but a reply you haven't sent within an hour is
-// almost certainly abandoned.
-const REPLY_CTX_TTL = 60 * 60; // 1 hour, in seconds
-
-// Discord limits
-const MAX_INPUT = 4000; // cap what we send to the model
-
+const MAX_INPUT = 4000;
 const NO_TEXT = "⚠️ No text to translate.";
 const FAILED = "⚠️ Translation failed, try again.";
 
@@ -59,159 +52,181 @@ interface MessageBody {
   components?: unknown[];
 }
 
-/** What we stash in KV behind a reply button. */
-interface ReplyCtx {
-  original: string;
-  translation: string;
-}
+type Job =
+  | { kind: "message"; text: string; message: Message }
+  | { kind: "draft"; text: string; lang: string }
+  | { kind: "reply"; text: string; context: string; lang: string };
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    if (request.method !== "POST") {
-      return new Response("discord-translate-bot", { status: 200 });
-    }
+  async scheduled(_event: ScheduledController, env: Env) {
+    await cleanup(env.DB);
+  },
 
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (request.method !== "POST") return new Response("discord-translate-bot");
+    const started = Date.now();
     const signature = request.headers.get("X-Signature-Ed25519");
     const timestamp = request.headers.get("X-Signature-Timestamp");
     const body = await request.arrayBuffer();
-
-    const valid =
-      signature != null &&
-      timestamp != null &&
-      (await verifyKey(body, signature, timestamp, env.DISCORD_PUBLIC_KEY));
-    if (!valid) {
+    if (
+      !signature ||
+      !timestamp ||
+      !/^\d+$/.test(timestamp) ||
+      Math.abs(started / 1000 - Number(timestamp)) > 300 ||
+      !(await verifyKey(body, signature, timestamp, env.DISCORD_PUBLIC_KEY).catch(() => false))
+    ) {
       return new Response("invalid request signature", { status: 401 });
     }
 
     const interaction = JSON.parse(new TextDecoder().decode(body));
-
     if (interaction.type === InteractionType.PING) {
       return jsonResponse({ type: InteractionResponseType.PONG });
     }
-
-    if (interaction.type === InteractionType.APPLICATION_COMMAND) {
-      const data = interaction.data;
-
-      // Message context menu "Translate" → auto-direction (translateAuto). The
-      // result is translation-only; the original is stashed in KV behind the
-      // "translate a reply" button (see deferTranslate).
-      if (data.type === CMD_MESSAGE) {
-        const message = data.resolved?.messages?.[data.target_id];
-        const text = (message?.content ?? "").slice(0, MAX_INPUT);
-        return deferTranslate(ctx, interaction, env, text, "auto", true);
-      }
-
-      // Slash "/translate" → explicit target, default secondary language. No button.
-      if (data.type === CMD_CHAT_INPUT) {
-        const options: { name: string; value: string }[] = data.options ?? [];
-        const opt = (name: string) => options.find((o) => o.name === name)?.value;
-        const text = String(opt("text") ?? "").slice(0, MAX_INPUT);
-        const target =
-          String(opt("target") ?? "").trim() || resolveLangConfig(env).secondary;
-        return deferTranslate(ctx, interaction, env, text, target, false);
-      }
-    }
-
-    // Reply button on a translation result → open the reply modal. The original
-    // message lives in KV under the key embedded in the button's custom_id.
-    const customId: string = interaction.data?.custom_id ?? "";
+    const { type, data } = interaction;
     if (
-      interaction.type === InteractionType.MESSAGE_COMPONENT &&
-      customId.startsWith(`${REPLY_BUTTON}:`)
+      type === InteractionType.APPLICATION_COMMAND &&
+      data.name &&
+      data.name !== (data.type === CMD_MESSAGE ? "Translate" : "translate")
     ) {
-      const key = customId.slice(REPLY_BUTTON.length + 1);
-      const stored = await env.REPLY_CTX.get<ReplyCtx>(key, { type: "json" });
-      // Key missing/expired → still let the user reply, just without context.
-      return jsonResponse(
-        buildReplyModal(stored?.original ?? "", stored?.translation ?? ""),
-      );
+      return notice("Unknown command.");
+    }
+    if (!isGuildInteraction(interaction)) return notice("Use this bot in an installed server.");
+    const id: string = data?.custom_id ?? "";
+    if (type === InteractionType.MESSAGE_COMPONENT && id.startsWith(REPLY_BUTTON + ":")) {
+      // A modal must be the initial response, even if D1 is unavailable.
+      try {
+        const uuid = id.slice(REPLY_BUTTON.length + 1);
+        const ms = remaining(started + 2400, 1000);
+        const stored = await bounded(readReply(env, interaction, uuid), ms);
+        if (stored) return jsonResponse(buildReplyModal(stored.original, stored.translation));
+      } catch {
+        console.warn("Reply context unavailable");
+      }
+      return jsonResponse(buildReplyModal("", ""));
     }
 
-    // Reply modal submitted → translate the reply with context.
-    if (
-      interaction.type === InteractionType.MODAL_SUBMIT &&
-      interaction.data?.custom_id === REPLY_MODAL
-    ) {
-      const v = extractModalValues(interaction.data.components);
-      const reply = (v.reply ?? "").slice(0, MAX_INPUT);
-      const context = (v.ctx ?? "").slice(0, MAX_INPUT);
-      const lang = (v.lang ?? "").trim();
-      return deferReply(ctx, interaction, env, reply, context, lang);
+    let job: Job;
+    if (type === InteractionType.APPLICATION_COMMAND && data.type === CMD_MESSAGE) {
+      const msg: Message | undefined = data.resolved?.messages?.[data.target_id];
+      if (
+        !msg ||
+        msg.id !== data.target_id ||
+        msg.channel_id !== interaction.channel_id ||
+        (msg.guild_id && msg.guild_id !== interaction.guild_id)
+      )
+        return notice(NO_TEXT);
+      job = { kind: "message", text: (msg.content ?? "").slice(0, MAX_INPUT), message: msg };
+    } else if (type === InteractionType.APPLICATION_COMMAND && data.type === CMD_CHAT_INPUT) {
+      const options: { name: string; value: string }[] = data.options ?? [];
+      const opt = (key: string) => options.find((o) => o.name === key)?.value ?? "";
+      job = {
+        kind: "draft",
+        text: opt("text").slice(0, MAX_INPUT),
+        lang: opt("target").trim().slice(0, 30) || resolveLangConfig(env).secondary,
+      };
+    } else if (type === InteractionType.MODAL_SUBMIT && id === REPLY_MODAL) {
+      const v = extractModalValues(data.components);
+      job = {
+        kind: "reply",
+        text: (v.reply ?? "").slice(0, MAX_INPUT),
+        context: (v.ctx ?? "").slice(0, MAX_INPUT),
+        lang: (v.lang ?? "").trim().slice(0, 30),
+      };
+    } else {
+      return notice("Unknown command.");
     }
 
-    // Unhandled interaction type — acknowledge harmlessly.
-    return jsonResponse({ type: InteractionResponseType.PONG });
+    ctx.waitUntil(deliver(env, interaction, job, started + 25_000));
+    return deferredEphemeral();
   },
 };
 
-/** Defer ephemerally, then translate `text` and edit the reply in. */
-function deferTranslate(
-  ctx: ExecutionContext,
-  interaction: { token: string },
-  env: Env,
-  text: string,
-  target: string,
-  withReplyButton: boolean,
-): Response {
-  const produce = async (): Promise<MessageBody> => {
-    if (!text.trim()) return { content: NO_TEXT };
-    let translated: string;
-    try {
-      const cfg = resolveLlmConfig(env);
-      translated =
-        target === "auto"
-          ? await translateAuto(text, resolveLangConfig(env), cfg)
-          : await translateTo(text, target, cfg);
-    } catch (err) {
-      console.error("translate failed", err);
-      return { content: FAILED };
-    }
-    if (withReplyButton) {
-      // Stash the original in KV and reference it from the button, so the result
-      // message is just the translation — the original no longer eats into the
-      // 2000-char budget (and isn't capped to fit one message anymore).
-      const key = crypto.randomUUID();
-      const original = text.replace(/\s+/g, " ").trim();
-      await env.REPLY_CTX.put(
-        key,
-        JSON.stringify({ original, translation: translated } satisfies ReplyCtx),
-        { expirationTtl: REPLY_CTX_TTL },
-      );
-      return { content: translated, components: [replyButtonRow(key)] };
-    }
-    return { content: translated };
-  };
-
-  ctx.waitUntil(
-    produce().then((b) => editOriginalResponse(env.DISCORD_APP_ID, interaction.token, b)),
-  );
-  return deferredEphemeral();
+async function deliver(env: Env, i: GuildInteraction, job: Job, end: number) {
+  const started = Date.now();
+  let body: MessageBody;
+  try {
+    body = await produce(env, i, job, end);
+  } catch {
+    console.error("Translation unavailable");
+    body = { content: FAILED };
+  }
+  try {
+    await editOriginalResponse(
+      env.DISCORD_APP_ID,
+      i.token,
+      body,
+      AbortSignal.timeout(remaining(end, 4000)),
+    );
+  } catch {
+    console.error("Discord response failed");
+  }
+  console.log({ stage: "delivery", kind: job.kind, ms: Date.now() - started });
 }
 
-/** Defer ephemerally, then translate the reply draft (with context) and edit it in. */
-function deferReply(
-  ctx: ExecutionContext,
-  interaction: { token: string },
-  env: Env,
-  reply: string,
-  context: string,
-  lang: string,
-): Response {
-  const produce = async (): Promise<MessageBody> => {
-    if (!reply.trim()) return { content: NO_TEXT };
-    try {
-      const out = await translateReply(reply, context, lang, resolveLlmConfig(env));
-      return { content: out };
-    } catch (err) {
-      console.error("translateReply failed", err);
-      return { content: FAILED };
-    }
-  };
+async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Promise<MessageBody> {
+  if (!job.text.trim()) return { content: NO_TEXT };
+  if (job.kind === "reply" && !job.context.trim() && !job.lang) {
+    return { content: "Please enter a target language or provide the original message." };
+  }
 
-  ctx.waitUntil(
-    produce().then((b) => editOriginalResponse(env.DISCORD_APP_ID, interaction.token, b)),
-  );
-  return deferredEphemeral();
+  try {
+    const { success } = await bounded(env.USER_LIMIT.limit({ key: i.member.user.id }), 500);
+    if (!success) return { content: "Please wait a few seconds before translating again." };
+    const limit = Number(env.GUILD_DAILY_LIMIT);
+    if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid limit");
+    if (limit && !(await bounded(reserveTranslation(env.DB, i.guild_id, limit), 1000))) {
+      return { content: "This server has reached its daily translation limit." };
+    }
+  } catch {
+    console.warn("Quota check unavailable");
+    return { content: "Unable to check translation limits. Please try again later." };
+  }
+
+  const cfg = { ...resolveLlmConfig(env), deadline: end - 4000 };
+  const { text, restore } = protectText(job.text);
+  if (job.kind === "draft") return { content: restore(await translateTo(text, job.lang, cfg)) };
+  if (job.kind === "reply") {
+    return {
+      content: restore(await translateReply(text, redactReferences(job.context), job.lang, cfg)),
+    };
+  }
+
+  const langs = resolveLangConfig(env);
+  let context: ReturnType<typeof selectedContext> | undefined;
+  let stage = "history";
+  try {
+    const conversation = await collectHistory(i, env, job.message, text, AbortSignal.timeout(1500));
+    if (conversation?.candidates.length) {
+      stage = "decision";
+      const chosen = await decide(conversation, langs, cfg, AbortSignal.timeout(1500));
+      context = selectedContext(conversation.current, chosen);
+      console.log({
+        stage,
+        candidates: conversation.candidates.length,
+        kept: chosen.length,
+        candidateChars: conversation.candidates.reduce((n, c) => n + Array.from(c.text).length, 0),
+        keptChars: chosen.reduce((n, c) => n + Array.from(c.text).length, 0),
+      });
+    }
+  } catch {
+    console.warn({ stage, fallback: "text-only" });
+  }
+  const content = restore(await translateAuto(text, langs, cfg, context));
+  try {
+    const ms = remaining(end - 3000, 1000);
+    const uuid = await bounded(saveReply(env, i, { original: job.text, translation: content }), ms);
+    return { content, components: [replyButtonRow(uuid)] };
+  } catch {
+    console.warn("Could not save reply context");
+    return { content };
+  }
+}
+
+function notice(content: string): Response {
+  return jsonResponse({
+    type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: { flags: InteractionResponseFlags.EPHEMERAL, content, allowed_mentions: { parse: [] } },
+  });
 }
 
 function replyButtonRow(key: string) {
@@ -228,7 +243,7 @@ function replyButtonRow(key: string) {
   };
 }
 
-/** Build the reply modal: read-only context + reply draft + target language. */
+/** Build the reply modal: editable context + reply draft + target language. */
 function buildReplyModal(original: string, translation: string) {
   return {
     type: InteractionResponseType.MODAL,
@@ -238,7 +253,7 @@ function buildReplyModal(original: string, translation: string) {
       components: [
         {
           type: C_TEXT_DISPLAY,
-          content: `**${translation || "(your reply will be translated)"}**`,
+          content: `**${translation.slice(0, 1900) || "(Context unavailable. Specify a target language or paste the original.)"}**`,
         },
         {
           type: C_LABEL,
@@ -314,13 +329,19 @@ async function editOriginalResponse(
   appId: string,
   token: string,
   body: MessageBody,
+  signal: AbortSignal,
 ): Promise<void> {
   const url = `https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`;
 
-  const payload: Record<string, unknown> = { content: body.content };
+  const payload: Record<string, unknown> = {
+    content: body.content,
+    allowed_mentions: { parse: [] },
+  };
   if (body.components) payload.components = body.components;
   const res = await fetch(url, {
     method: "PATCH",
+    signal,
+    redirect: "manual",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -328,10 +349,10 @@ async function editOriginalResponse(
 
   const errText = await res.text();
   if (isContentTooLong(res.status, errText)) {
-    await editWithFile(url, body);
+    await editWithFile(url, body, signal);
     return;
   }
-  console.error("editOriginalResponse failed", res.status, errText);
+  console.error("editOriginalResponse failed", res.status);
 }
 
 /** Discord rejects over-length content with error code 50035 (Invalid Form Body). */
@@ -340,24 +361,21 @@ function isContentTooLong(status: number, errText: string): boolean {
 }
 
 /** Resend the result as a text-file attachment (multipart), keeping any components. */
-async function editWithFile(url: string, body: MessageBody): Promise<void> {
+async function editWithFile(url: string, body: MessageBody, signal: AbortSignal): Promise<void> {
   const payload: Record<string, unknown> = {
+    allowed_mentions: { parse: [] },
     attachments: [{ id: 0, filename: "translation.txt" }],
   };
   if (body.components) payload.components = body.components;
 
   const form = new FormData();
   form.append("payload_json", JSON.stringify(payload));
-  form.append(
-    "files[0]",
-    new Blob([body.content], { type: "text/plain" }),
-    "translation.txt",
-  );
+  form.append("files[0]", new Blob([body.content], { type: "text/plain" }), "translation.txt");
 
   // No explicit Content-Type — the runtime sets multipart/form-data + boundary.
-  const res = await fetch(url, { method: "PATCH", body: form });
+  const res = await fetch(url, { method: "PATCH", body: form, signal, redirect: "manual" });
   if (!res.ok) {
-    console.error("editWithFile failed", res.status, await res.text());
+    console.error("editWithFile failed", res.status);
   }
 }
 

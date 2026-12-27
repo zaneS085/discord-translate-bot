@@ -1,15 +1,15 @@
-# Copy to .dev.vars and fill in. .dev.vars is gitignored.
-# Secrets used by the Worker (set in prod via `wrangler secret put <NAME>`):
+# Copy to .dev.vars locally. Use Wrangler secrets in production.
 DISCORD_PUBLIC_KEY=
 DISCORD_APP_ID=
+DISCORD_BOT_TOKEN=
 LLM_API_KEY=
+REPLY_SECRET=
 
-# Provider + language config live in wrangler.jsonc [vars] (LLM_BASE_URL, LLM_MODEL,
-# PRIMARY_LANG, SECONDARY_LANG). Uncomment here only to override them locally:
-# LLM_BASE_URL=https://openrouter.ai/api/v1
-# LLM_MODEL=anthropic/claude-haiku-4.5
+# Local registration only. Omit for an explicit --global registration.
+DISCORD_TEST_GUILD_ID=
+
+# Optional local overrides of wrangler.jsonc settings
+# CONTEXT_CHANNELS=123:456,123:789
+# GUILD_DAILY_LIMIT=10000
 # PRIMARY_LANG=Thai
 # SECONDARY_LANG=English
-
-# Used only by scripts/register.ts (command registration), not by the Worker:
-DISCORD_BOT_TOKEN=
