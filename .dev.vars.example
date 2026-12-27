@@ -2,7 +2,12 @@
 DISCORD_PUBLIC_KEY=
 DISCORD_APP_ID=
 DISCORD_BOT_TOKEN=
+# One key, or comma-separated keys from separate Google Cloud projects for translation load balancing.
 GEMINI_API_KEY=
+# Optional extra comma-separated translation keys (combined with GEMINI_API_KEY).
+# GEMINI_API_KEYS=
+# Optional fixed single key for Decision 2 (defaults to the first key; Decision does not load-balance).
+# GEMINI_DECISION_API_KEY=
 REPLY_SECRET=
 
 # Local registration only. Omit for an explicit --global registration.
@@ -11,9 +16,7 @@ DISCORD_TEST_GUILD_ID=
 # Optional local overrides of wrangler.jsonc settings
 # LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta
 # LLM_MODEL=gemini-3.1-flash-lite
-# LLM_FAST_MODEL=gemma-4-31b-it
 # LLM_HARD_MODEL=gemini-3.5-flash-lite
-# LLM_SHORT_MAX_CHARS=450
 # DECISION_HARD_THRESHOLD=0.65
 # CONTEXT_CHANNELS=123:456,123:789
 # GUILD_DAILY_LIMIT=10000

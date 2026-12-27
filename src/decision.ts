@@ -58,8 +58,7 @@ function clipChars(text: string, max: number): string {
 
 /** Whether a distinct hard-tier model is configured and needs Decision routing. */
 export function needsDifficultyRouting(cfg: LlmConfig): boolean {
-  if (!cfg.hardModel) return false;
-  return cfg.hardModel !== cfg.model || (Boolean(cfg.fastModel) && cfg.hardModel !== cfg.fastModel);
+  return Boolean(cfg.hardModel) && cfg.hardModel !== cfg.model;
 }
 
 // NOUL is P(yes); its confidence can be high for a confident "no".

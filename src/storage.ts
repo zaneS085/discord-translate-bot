@@ -64,6 +64,32 @@ export async function reserveTranslation(db: D1Database, guild: string, limit: n
   return row !== null;
 }
 
+export async function readUserLang(db: D1Database, userId: string): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT primary_lang FROM user_prefs WHERE user_id = ?")
+    .bind(userId)
+    .first<{ primary_lang: string }>();
+  const lang = row?.primary_lang?.trim();
+  return lang || null;
+}
+
+export async function saveUserLang(db: D1Database, userId: string, primaryLang: string) {
+  const clean = primaryLang.trim().slice(0, 30);
+  if (!clean) throw new Error("Invalid language");
+  const result = await db
+    .prepare(
+      `
+    INSERT INTO user_prefs (user_id, primary_lang, updated_at) VALUES (?, ?, unixepoch())
+    ON CONFLICT(user_id) DO UPDATE SET
+      primary_lang = excluded.primary_lang,
+      updated_at = excluded.updated_at
+  `,
+    )
+    .bind(userId, clean)
+    .run();
+  if (!result.success) throw new Error("Language preference not saved");
+}
+
 export async function cleanup(db: D1Database) {
   await db.batch([
     db.prepare("DELETE FROM reply_context WHERE expires_at <= unixepoch()"),

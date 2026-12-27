@@ -110,11 +110,39 @@ it("verifies signed commands, selects two messages and restores the original via
   };
   try {
     const db = await mf.getD1Database("DB");
-    for (const sql of readFileSync("migrations/0001_reply_context.sql", "utf8").split(";")) {
-      if (sql.trim()) await db.prepare(sql).run();
+    for (const file of ["migrations/0001_reply_context.sql", "migrations/0002_user_prefs.sql"]) {
+      for (const sql of readFileSync(file, "utf8").split(";")) {
+        if (sql.trim()) await db.prepare(sql).run();
+      }
     }
     expect((await invoke(1, {}, true)).status).toBe(401);
     expect(await (await invoke(1, {})).json()).toEqual({ type: 1 });
+
+    // First-time user is forced to pick a preferred language before any Discord history or LLM call.
+    const firstAck = await invoke(2, {
+      type: 3,
+      target_id: "106",
+      resolved: { messages: { "106": messages[6] } },
+    });
+    expect(await firstAck.json()).toEqual({ type: 5, data: { flags: 64 } });
+    await expect.poll(() => sent, { timeout: 5000 }).toBeDefined();
+    expect(sent.components[0].components[0].custom_id).toBe("pick_lang");
+    expect(calls).toEqual(["/api/v10/webhooks/44/tok/messages/@original"]);
+    expect(await db.prepare("SELECT used FROM guild_usage").first("used")).toBeNull();
+
+    // User picks Chinese from the select menu -> saved to D1 user_prefs.
+    sent = undefined;
+    calls.length = 0;
+    const pickAck = await invoke(3, { custom_id: "pick_lang", values: ["Chinese"] });
+    expect(await pickAck.json()).toEqual({ type: 6 });
+    await expect.poll(() => sent, { timeout: 5000 }).toBeDefined();
+    expect(
+      await db.prepare("SELECT primary_lang FROM user_prefs WHERE user_id='33'").first("primary_lang"),
+    ).toBe("Chinese");
+
+    // Subsequent Translate runs history + Decision + translation + D1 reply save.
+    sent = undefined;
+    calls.length = 0;
     const ack = await invoke(2, {
       type: 3,
       target_id: "106",
@@ -151,7 +179,7 @@ it("verifies signed commands, selects two messages and restores the original via
   }
 }, 15000);
 
-it("routes two-tier difficulty across Gemma 4 31B, Gemini 3.1 Flash Lite and Gemini 3.5 Flash Lite with 429 failover", async () => {
+it("load-balances translations across multiple API keys with two-tier routing while keeping Decision on a fixed key", async () => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const script = buildSync({
     entryPoints: ["src/index.ts"],
@@ -160,12 +188,12 @@ it("routes two-tier difficulty across Gemma 4 31B, Gemini 3.1 Flash Lite and Gem
     format: "esm",
     platform: "browser",
   }).outputFiles[0].text;
-  const calls: string[] = [];
-  const decisions: any[] = [];
-  const bodies: { path: string; body: any }[] = [];
+  const decisions: { key: string; body: any }[] = [];
+  const attempts: { path: string; key: string }[] = [];
   let sent: any;
   let nextHard = 0.2;
-  let rateLimitHard = false;
+  let rateLimit35Mode: "none" | "first-only" | "all" = "none";
+  let hard35RateLimited = false;
 
   const mf = new Miniflare({
     script,
@@ -180,11 +208,10 @@ it("routes two-tier difficulty across Gemma 4 31B, Gemini 3.1 Flash Lite and Gem
       ),
       DISCORD_APP_ID: "44",
       DISCORD_BOT_TOKEN: "bot-secret",
-      GEMINI_API_KEY: "ai-secret",
+      GEMINI_DECISION_API_KEY: "decision-fixed-key",
+      GEMINI_API_KEYS: "key-a,key-b",
       LLM_MODEL: "gemini-3.1-flash-lite",
-      LLM_FAST_MODEL: "gemma-4-31b-it",
       LLM_HARD_MODEL: "gemini-3.5-flash-lite",
-      LLM_SHORT_MAX_CHARS: "50",
       DECISION_HARD_THRESHOLD: "0.65",
       PRIMARY_LANG: "Chinese",
       REPLY_SECRET: "test-secret",
@@ -193,7 +220,6 @@ it("routes two-tier difficulty across Gemma 4 31B, Gemini 3.1 Flash Lite and Gem
     },
     outboundService: async (req: LocalRequest) => {
       const url = new URL(req.url);
-      calls.push(url.pathname);
       if (req.method === "GET") {
         return LocalResponse.json([
           {
@@ -207,7 +233,10 @@ it("routes two-tier difficulty across Gemma 4 31B, Gemini 3.1 Flash Lite and Gem
         ]);
       }
       if (url.pathname.endsWith("/decisions")) {
-        decisions.push(await req.json());
+        decisions.push({
+          key: req.headers.get("x-goog-api-key") ?? "",
+          body: await req.json(),
+        });
         return LocalResponse.json({
           answers: {
             useful: { type: "noul", noul: 0.9 },
@@ -218,15 +247,19 @@ it("routes two-tier difficulty across Gemma 4 31B, Gemini 3.1 Flash Lite and Gem
         });
       }
       if (url.pathname.endsWith(":generateContent")) {
-        const body = await req.json();
-        bodies.push({ path: url.pathname, body });
-        if (rateLimitHard && url.pathname.includes("gemini-3.5-flash-lite")) {
-          return new LocalResponse("quota", { status: 429 });
+        const key = req.headers.get("x-goog-api-key") ?? "";
+        attempts.push({ path: url.pathname, key });
+        if (url.pathname.includes("gemini-3.5-flash-lite")) {
+          if (rateLimit35Mode === "all") return new LocalResponse("quota", { status: 429 });
+          if (rateLimit35Mode === "first-only" && !hard35RateLimited) {
+            hard35RateLimited = true;
+            return new LocalResponse("quota", { status: 429 });
+          }
         }
         return LocalResponse.json({
           candidates: [
             {
-              content: { parts: [{ text: "<think>brief</think>\n好译文" }] },
+              content: { parts: [{ text: "好译文" }] },
               finishReason: "STOP",
             },
           ],
@@ -283,36 +316,46 @@ it("routes two-tier difficulty across Gemma 4 31B, Gemini 3.1 Flash Lite and Gem
 
   try {
     const db = await mf.getD1Database("DB");
-    for (const sql of readFileSync("migrations/0001_reply_context.sql", "utf8").split(";")) {
-      if (sql.trim()) await db.prepare(sql).run();
+    for (const file of ["migrations/0001_reply_context.sql", "migrations/0002_user_prefs.sql"]) {
+      for (const sql of readFileSync(file, "utf8").split(";")) {
+        if (sql.trim()) await db.prepare(sql).run();
+      }
     }
+    await db
+      .prepare("INSERT INTO user_prefs (user_id, primary_lang, updated_at) VALUES ('33', 'Chinese', unixepoch())")
+      .run();
 
-    // 1) Standard + short -> single bundled Decision (useful+evidence+hard) -> Gemma 4 31B with MINIMAL thinking
+    // 1) Two standard calls rotate across both keys on gemini-3.1-flash-lite
     nextHard = 0.2;
-    const out1 = await invoke("101", "Okay.");
-    expect(out1.content).toBe("好译文");
-    expect(Object.keys(decisions[0].questions).sort()).toEqual(["evidence", "hard", "useful"]);
-    expect(bodies[0].path).toBe("/v1beta/models/gemma-4-31b-it:generateContent");
-    expect(bodies[0].body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "MINIMAL" });
-
-    // 2) Hard + short + 3.5 rate-limited -> 3.5 (429) fails over immediately to Gemma 4 31B
-    calls.length = 0;
-    bodies.length = 0;
-    nextHard = 0.91;
-    rateLimitHard = true;
-    await invoke("102", "Great. Just great.");
-    expect(bodies.map((b) => b.path)).toEqual([
-      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
-      "/v1beta/models/gemma-4-31b-it:generateContent",
-    ]);
-
-    // 3) Hard + long (>50 chars) while 3.5 is cooling -> skips 3.5 directly to 3.1 Flash Lite (250K TPM)
-    bodies.length = 0;
-    await invoke("103", "A".repeat(60));
-    expect(bodies.map((b) => b.path)).toEqual([
+    expect((await invoke("101", "Okay.")).content).toBe("好译文");
+    expect((await invoke("102", "Sure.")).content).toBe("好译文");
+    expect(attempts.map((a) => a.path)).toEqual([
+      "/v1beta/models/gemini-3.1-flash-lite:generateContent",
       "/v1beta/models/gemini-3.1-flash-lite:generateContent",
     ]);
-    expect(bodies[0].body.generationConfig.thinkingConfig).toBeUndefined();
+    expect(new Set(attempts.map((a) => a.key))).toEqual(new Set(["key-a", "key-b"]));
+
+    // 2) Hard call hits 429 on first 3.5 key -> fails over to second key on SAME model (gemini-3.5-flash-lite)
+    attempts.length = 0;
+    nextHard = 0.91;
+    rateLimit35Mode = "first-only";
+    await invoke("103", "Great. Just great.");
+    expect(attempts.map((a) => a.path)).toEqual([
+      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+      "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+    ]);
+    expect(new Set(attempts.map((a) => a.key))).toEqual(new Set(["key-a", "key-b"]));
+
+    // 3) All keys hit 429 on 3.5 -> falls back to gemini-3.1-flash-lite
+    attempts.length = 0;
+    rateLimit35Mode = "all";
+    await invoke("104", "Another sarcastic remark.");
+    expect(attempts.at(-1)?.path).toBe("/v1beta/models/gemini-3.1-flash-lite:generateContent");
+
+    // Decision always stayed on the single fixed key without load balancing.
+    expect(decisions).toHaveLength(4);
+    expect(decisions.every((d) => d.key === "decision-fixed-key")).toBe(true);
+    expect(Object.keys(decisions[0].body.questions).sort()).toEqual(["evidence", "hard", "useful"]);
   } finally {
     await mf.dispose();
   }

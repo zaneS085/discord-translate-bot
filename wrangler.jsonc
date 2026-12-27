@@ -6,12 +6,9 @@
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
     "LLM_BASE_URL": "https://generativelanguage.googleapis.com/v1beta",
-    // Standard tier: Gemma 4 31B (short, high RPD) = Gemini 3.1 Flash Lite (long, 250K TPM).
+    // Standard tier: Gemini 3.1 Flash Lite; Hard tier: Gemini 3.5 Flash Lite.
     "LLM_MODEL": "gemini-3.1-flash-lite",
-    "LLM_FAST_MODEL": "gemma-4-31b-it",
-    // Hard tier: Gemini 3.5 Flash Lite for sarcasm, slang, idioms, delicate tone or dense jargon.
     "LLM_HARD_MODEL": "gemini-3.5-flash-lite",
-    "LLM_SHORT_MAX_CHARS": "450",
     "DECISION_HARD_THRESHOLD": "0.65",
     "PRIMARY_LANG": "Chinese",
     "SECONDARY_LANG": "English",

@@ -2,9 +2,11 @@
 
 Cloudflare Worker 接收服务器内的 Discord 交互。用户主动触发翻译，只有调用者可见。Bot 不监听全部消息，不需要常驻 Gateway。
 
-- **右键消息 → Apps → Translate**。按正文判断翻译方向。启用上下文的频道由 Gemini Decision 2 在单次请求中同时完成上下文筛选和两档难度判断；未启用上下文时仅做轻量化难度判断，自动路由到常规池（Gemma 4 31B / Gemini 3.1 Flash Lite）或困难档（Gemini 3.5 Flash Lite）。
+- **首次使用强制选择偏好语言**。新用户第一次点击 **Translate** 或使用 **`/translate`** 时，会先弹出私密语言选择器（支持常见 16 种语言及自定义语言输入），保存到 D1 的 `user_prefs` 表。设置后，右键翻译任何其他语言都会自动翻译为你的偏好语言（同语种则翻为第二语言，默认 English）；`/translate` 不填目标语言时默认翻为 English（英语用户默认翻为服务器主语言）。随时可通过译文下的 **🌐 Language** 按钮或 **`/language`** 命令修改。
+- **右键消息 → Apps → Translate**。按正文判断翻译方向。启用上下文的频道由 Gemini Decision 2 在单次请求中同时完成上下文筛选和两档难度判断；未启用上下文时仅做轻量化难度判断，自动路由到常规档（Gemini 3.1 Flash Lite）或困难档（Gemini 3.5 Flash Lite）。
 - **Translate a reply**。点击按钮后可以编辑或清空原文，填写回复草稿。目标语言留空时沿用原文语言。两者都为空时需指定语言。
-- **`/translate text:… target:…`**。直接翻译草稿，默认使用第二语言。不会附带频道历史。
+- **`/translate text:… target:…`**。直接翻译草稿，未填 `target` 时默认译为 English（英语用户默认翻为服务器主语言）。不会附带频道历史。
+- **`/language [lang:…]`**。查看或修改个人偏好语言。
 
 超长结果用 TXT 附件发送。所有回写禁用提及通知。详情见[架构与验收标准](docs/context-routing.zh-CN.md)和[离线交互示例](docs/context-routing.html)。
 
@@ -34,10 +36,11 @@ npx wrangler deploy --dry-run --outdir dist
 | `DISCORD_APP_ID`、`DISCORD_PUBLIC_KEY` | General Information 下的 Application ID 和 Public Key |
 | `DISCORD_BOT_TOKEN` | Bot 页面生成，用于命令注册和经过授权的历史读取 |
 | `DISCORD_TEST_GUILD_ID` | 测试服务器 ID，仅供注册脚本使用 |
-| `GEMINI_API_KEY` | [Google AI Studio API 密钥](https://aistudio.google.com/apikey)（[官方 API 参考](https://aistudio.google.com/api-reference)），供两个 Gemini 模型共用；也兼容旧变量名 `LLM_API_KEY` |
+| `GEMINI_API_KEY` / `GEMINI_API_KEYS` | [Google AI Studio API 密钥](https://aistudio.google.com/apikey)（[官方 API 参考](https://aistudio.google.com/api-reference)）。可填单个或多个逗号分隔的密钥（来自不同 Google Cloud 项目）用于翻译负载均衡；也兼容旧变量名 `LLM_API_KEY` |
+| `GEMINI_DECISION_API_KEY` | 可选，单独指定给 `gemini-decision-2` 的固定单密钥（不做负载均衡；未填时默认固定使用第一个密钥） |
 | `REPLY_SECRET` | 独立随机值，建议至少 32 个随机字节。可通过密码管理器生成。轮换后旧按钮无法恢复原文 |
 
-先运行 `npm run register -- --link-only` 获取安装链接。完成安装后执行 `npm run register`，只向测试服务器逐条注册这两个命令。准备推广到所有安装服务器时才用 `npm run register -- --global`。脚本会更新同名同类型命令，保留其他命令。完成全局注册后可在开发者工具中移除测试服务器的同名覆盖项。
+先运行 `npm run register -- --link-only` 获取安装链接。完成安装后执行 `npm run register`，向测试服务器逐条注册这三个命令（`Translate`、`/translate`、`/language`）。准备推广到所有安装服务器时才用 `npm run register -- --global`。脚本会更新同名同类型命令，保留其他命令。完成全局注册后可在开发者工具中移除测试服务器的同名覆盖项。
 
 ### 2. 配置上下文
 
@@ -47,11 +50,11 @@ npx wrangler deploy --dry-run --outdir dist
 
 - 每次只读取目标消息之前的 8 条和必要时的一条直接引用。普通候选限 10 分钟内。引用可更早。每条候选最多 240 个 Unicode 码点。
 - 最多 6 条候选会连同正文发送到 Google 官方 [Decisions API](https://aistudio.google.com/docs/decisions-api)（`POST https://generativelanguage.googleapis.com/v1beta/decisions`，模型 `gemini-decision-2`）。当配置了 `LLM_HARD_MODEL` 时，同一次请求会顺带评估一个 `hard`（`noul`）两档难度问题；无候选上下文的翻译则发一次单问题 `hard` 请求（失败或超时自动降级常规档）。Worker 只接受预先生成的空集、单条或双条组合。
-- 翻译调用 Google 官方 `generateContent` 接口，按**两档 + 长度**自动路由并在遇到 `429 / 503` 时零等待切换下一模型（单实例内存冷却，不额外写入 D1）：
-  - **常规档（Standard）**：`LLM_FAST_MODEL`（默认 `gemma-4-31b-it`，高 RPD、显式设置 `thinkingLevel: "MINIMAL"` 节省 16K TPM）与 `LLM_MODEL`（默认 `gemini-3.1-flash-lite`，250K TPM）视为同质量常规池；按正文 + 选中上下文总长度是否超过 `LLM_SHORT_MAX_CHARS`（默认 `450`）自动分流（短句优先 `gemma-4-31b-it → gemini-3.1-flash-lite → gemini-3.5-flash-lite`，长句优先 `gemini-3.1-flash-lite → gemini-3.5-flash-lite → gemma-4-31b-it`）。
-  - **困难档（Hard，`hard.noul >= DECISION_HARD_THRESHOLD`，默认 `0.65`）**：优先 `LLM_HARD_MODEL`（默认 `gemini-3.5-flash-lite`），遇限流按长度自动降级到常规池（短句先切 `gemma-4-31b-it`，长句先切 `gemini-3.1-flash-lite`）。
-  - 将 `LLM_FAST_MODEL`、`LLM_HARD_MODEL` 留空即可退回纯单模型（`LLM_MODEL`）。
-- 两个接口均通过 `x-goog-api-key` 请求头鉴权，默认指向 `https://generativelanguage.googleapis.com/v1beta`。运行日志只保留阶段、路由档位、命中模型、尝试次数、用量、耗时、计数和错误状态。
+- 翻译调用 Google 官方 `generateContent` 接口，按**两档模型 + 多 Key 轮询负载均衡**执行，遇 `429 / 503` 零等待切换（纯内存冷却，0 D1 写入）：
+  - **常规档（Standard）**：`LLM_MODEL`（默认 `gemini-3.1-flash-lite`），困难档为兜底。
+  - **困难档（Hard，`hard.noul >= DECISION_HARD_THRESHOLD`，默认 `0.65`）**：`LLM_HARD_MODEL`（默认 `gemini-3.5-flash-lite`），常规档为兜底；将 `LLM_HARD_MODEL` 留空即可退回纯单模型。
+  - **多 Key 负载均衡（仅翻译模型）**：配置多个密钥（在 `GEMINI_API_KEY` 或 `GEMINI_API_KEYS` 中用英文逗号分隔）时，每个模型独立随机起点轮询，并按 `(key, model)` 维度隔离冷却——优先切换**同模型的下一个可用 Key**，仅当同模型所有 Key 均受限时才切到另一模型；某个 Key 返回 `401/403` 时自动隔离该 Key，不连累其余 Key。Decision 始终固定使用单个密钥（`GEMINI_DECISION_API_KEY` 或第一个 Key），不做负载均衡。
+- 两个接口均通过 `x-goog-api-key` 请求头鉴权，默认指向 `https://generativelanguage.googleapis.com/v1beta`。运行日志只保留阶段、路由档位、命中模型、Key 序号（不记密钥本身）、尝试次数、用量、耗时、计数和错误状态。
 
 `PRIMARY_LANG` 与 `SECONDARY_LANG` 控制右键翻译的自动方向（主语言翻成第二语言，其余语言翻成主语言，可用完整英文语言名修改）。
 

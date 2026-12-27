@@ -10,6 +10,10 @@ import {
   translateReply,
   resolveLlmConfig,
   resolveLangConfig,
+  resolveUserLangConfig,
+  sanitizeLanguage,
+  LANGUAGE_OPTIONS,
+  type LangConfig,
   type LlmConfig,
   type RouteDecision,
 } from "./translate";
@@ -28,17 +32,25 @@ import {
   type DifficultyInput,
 } from "./decision";
 import { bounded, remaining } from "./runtime";
-import { cleanup, readReply, saveReply, reserveTranslation, type Storage } from "./storage";
+import {
+  cleanup,
+  readReply,
+  saveReply,
+  readUserLang,
+  saveUserLang,
+  reserveTranslation,
+  type Storage,
+} from "./storage";
 
 export interface Env extends Storage, HistoryConfig {
   DISCORD_PUBLIC_KEY: string;
+  GEMINI_DECISION_API_KEY?: string;
   GEMINI_API_KEY?: string;
+  GEMINI_API_KEYS?: string;
   LLM_API_KEY?: string;
   LLM_BASE_URL?: string;
   LLM_MODEL?: string;
-  LLM_FAST_MODEL?: string;
   LLM_HARD_MODEL?: string;
-  LLM_SHORT_MAX_CHARS?: string;
   DECISION_HARD_THRESHOLD?: string;
   PRIMARY_LANG?: string;
   SECONDARY_LANG?: string;
@@ -50,14 +62,22 @@ const CMD_CHAT_INPUT = 1;
 const CMD_MESSAGE = 3;
 const C_ACTION_ROW = 1;
 const C_BUTTON = 2;
+const C_STRING_SELECT = 3;
 const C_TEXT_INPUT = 4;
 const C_TEXT_DISPLAY = 10;
 const C_LABEL = 18;
 const REPLY_BUTTON = "open_reply";
 const REPLY_MODAL = "replymodal";
+const LANG_BUTTON = "open_lang";
+const LANG_SELECT = "pick_lang";
+const LANG_MODAL = "langmodal";
+const CUSTOM_LANG = "__custom__";
 const MAX_INPUT = 4000;
 const NO_TEXT = "⚠️ No text to translate.";
 const FAILED = "⚠️ Translation failed, try again.";
+const ONBOARDING_PROMPT =
+  "🌐 **首次使用请先选择你的偏好语言**\n" +
+  "设置后，右键 **Translate** 会把别人发的任何语言自动翻译成你的偏好语言；**`/translate`** 未指定目标语言时默认翻译为 **English**（英语用户默认翻为中文）。";
 
 interface MessageBody {
   content: string;
@@ -67,7 +87,9 @@ interface MessageBody {
 type Job =
   | { kind: "message"; text: string; message: Message }
   | { kind: "draft"; text: string; lang: string }
-  | { kind: "reply"; text: string; context: string; lang: string };
+  | { kind: "reply"; text: string; context: string; lang: string }
+  | { kind: "show_lang" }
+  | { kind: "set_lang"; lang: string };
 
 export default {
   async scheduled(_event: ScheduledController, env: Env) {
@@ -98,7 +120,10 @@ export default {
     if (
       type === InteractionType.APPLICATION_COMMAND &&
       data.name &&
-      data.name !== (data.type === CMD_MESSAGE ? "Translate" : "translate")
+      !(
+        (data.type === CMD_MESSAGE && data.name === "Translate") ||
+        (data.type === CMD_CHAT_INPUT && (data.name === "translate" || data.name === "language"))
+      )
     ) {
       return notice("Unknown command.");
     }
@@ -116,6 +141,21 @@ export default {
       }
       return jsonResponse(buildReplyModal("", ""));
     }
+    if (type === InteractionType.MESSAGE_COMPONENT && id === LANG_BUTTON) {
+      ctx.waitUntil(deliver(env, interaction, { kind: "show_lang" }, started + 25_000));
+      return deferredEphemeral();
+    }
+    if (type === InteractionType.MESSAGE_COMPONENT && id === LANG_SELECT) {
+      const selected: string = data?.values?.[0] ?? "";
+      if (selected === CUSTOM_LANG) return jsonResponse(buildLangModal());
+      if (!LANGUAGE_OPTIONS.some((o) => o.value === selected)) {
+        return notice("⚠️ Please select a valid language.");
+      }
+      ctx.waitUntil(
+        deliver(env, interaction, { kind: "set_lang", lang: selected }, started + 25_000),
+      );
+      return deferredUpdate();
+    }
 
     let job: Job;
     if (type === InteractionType.APPLICATION_COMMAND && data.type === CMD_MESSAGE) {
@@ -128,13 +168,21 @@ export default {
       )
         return notice(NO_TEXT);
       job = { kind: "message", text: (msg.content ?? "").slice(0, MAX_INPUT), message: msg };
+    } else if (
+      type === InteractionType.APPLICATION_COMMAND &&
+      data.type === CMD_CHAT_INPUT &&
+      data.name === "language"
+    ) {
+      const options: { name: string; value: string }[] = data.options ?? [];
+      const lang = (options.find((o) => o.name === "lang")?.value ?? "").trim();
+      job = lang ? { kind: "set_lang", lang } : { kind: "show_lang" };
     } else if (type === InteractionType.APPLICATION_COMMAND && data.type === CMD_CHAT_INPUT) {
       const options: { name: string; value: string }[] = data.options ?? [];
       const opt = (key: string) => options.find((o) => o.name === key)?.value ?? "";
       job = {
         kind: "draft",
         text: opt("text").slice(0, MAX_INPUT),
-        lang: opt("target").trim().slice(0, 30) || resolveLangConfig(env).secondary,
+        lang: opt("target").trim().slice(0, 30),
       };
     } else if (type === InteractionType.MODAL_SUBMIT && id === REPLY_MODAL) {
       const v = extractModalValues(data.components);
@@ -144,6 +192,13 @@ export default {
         context: (v.ctx ?? "").slice(0, MAX_INPUT),
         lang: (v.lang ?? "").trim().slice(0, 30),
       };
+    } else if (type === InteractionType.MODAL_SUBMIT && id === LANG_MODAL) {
+      const v = extractModalValues(data.components);
+      const clean = sanitizeLanguage(v.lang ?? "");
+      if (!clean) {
+        return notice("⚠️ 请输入有效的语言名称（仅限字母/文字、空格和括号，最多 30 字）。");
+      }
+      job = { kind: "set_lang", lang: clean };
     } else {
       return notice("Unknown command.");
     }
@@ -176,6 +231,43 @@ async function deliver(env: Env, i: GuildInteraction, job: Job, end: number) {
 }
 
 async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Promise<MessageBody> {
+  if (job.kind === "show_lang") {
+    let current: string | null = null;
+    try {
+      current = await bounded(readUserLang(env.DB, i.member.user.id), 1000);
+    } catch {
+      console.warn("User language preference unavailable");
+    }
+    const content = current
+      ? `🌐 当前偏好语言：**${languageLabel(current)}**\n请在下方选择新的偏好语言：`
+      : ONBOARDING_PROMPT;
+    return { content, components: [languageSelectRow(current ?? undefined)] };
+  }
+  if (job.kind === "set_lang") {
+    const clean = sanitizeLanguage(job.lang);
+    if (!clean) {
+      return {
+        content: "⚠️ 请输入有效的语言名称（如 Chinese、English、Japanese，最多 30 字）。",
+        components: [],
+      };
+    }
+    try {
+      await bounded(saveUserLang(env.DB, i.member.user.id, clean), 1500);
+    } catch {
+      console.warn("Could not save user language preference");
+      return { content: "⚠️ 保存偏好语言失败，请稍后重试。" };
+    }
+    const langs = resolveUserLangConfig(clean, env);
+    return {
+      content:
+        `✅ 已设置偏好语言：**${languageLabel(clean)}**\n` +
+        `• 右键 **Translate**：其他语言自动翻译为 **${langs.primary}**（${langs.primary} 消息翻为 **${langs.secondary}**）\n` +
+        `• **\`/translate\`**：未指定目标语言时默认翻译为 **${langs.secondary}**\n\n` +
+        `现在可以重新发起翻译；随时可点击译文下方的 **🌐 Language** 按钮或使用 **\`/language\`** 修改。`,
+      components: [],
+    };
+  }
+
   if (!job.text.trim()) return { content: NO_TEXT };
   if (job.kind === "reply" && !job.context.trim() && !job.lang) {
     return { content: "Please enter a target language or provide the original message." };
@@ -184,6 +276,25 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
   try {
     const { success } = await bounded(env.USER_LIMIT.limit({ key: i.member.user.id }), 500);
     if (!success) return { content: "Please wait a few seconds before translating again." };
+  } catch {
+    console.warn("Quota check unavailable");
+    return { content: "Unable to check translation limits. Please try again later." };
+  }
+
+  let langs: LangConfig = resolveLangConfig(env);
+  if (job.kind === "message" || job.kind === "draft") {
+    try {
+      const userPrimary = await bounded(readUserLang(env.DB, i.member.user.id), 1000);
+      if (!userPrimary) {
+        return { content: ONBOARDING_PROMPT, components: [languageSelectRow()] };
+      }
+      langs = resolveUserLangConfig(userPrimary, env);
+    } catch {
+      console.warn("User language preference unavailable");
+    }
+  }
+
+  try {
     const limit = Number(env.GUILD_DAILY_LIMIT);
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid limit");
     if (limit && !(await bounded(reserveTranslation(env.DB, i.guild_id, limit), 1000))) {
@@ -197,11 +308,12 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
   const cfg = { ...resolveLlmConfig(env), deadline: end - 4000 };
   const { text, restore } = protectText(job.text);
   if (job.kind === "draft") {
+    const target = job.lang || langs.secondary;
     const route = await routeDifficulty(
-      { text, direction: `Translate current.text into ${job.lang}.` },
+      { text, direction: `Translate current.text into ${target}.` },
       cfg,
     );
-    return { content: restore(await translateTo(text, job.lang, cfg, route)) };
+    return { content: restore(await translateTo(text, target, cfg, route)) };
   }
   if (job.kind === "reply") {
     const safeContext = redactReferences(job.context);
@@ -220,7 +332,6 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
     };
   }
 
-  const langs = resolveLangConfig(env);
   let context: ReturnType<typeof selectedContext> | undefined;
   let route: RouteDecision = { hard: false };
   let decisionAttempted = false;
@@ -303,7 +414,68 @@ function replyButtonRow(key: string) {
         label: "✍️ Translate a reply",
         custom_id: `${REPLY_BUTTON}:${key}`,
       },
+      {
+        type: C_BUTTON,
+        style: 2,
+        label: "🌐 Language",
+        custom_id: LANG_BUTTON,
+      },
     ],
+  };
+}
+
+function languageLabel(value: string): string {
+  return LANGUAGE_OPTIONS.find((o) => o.value.toLowerCase() === value.toLowerCase())?.label ?? value;
+}
+
+function languageSelectRow(current?: string) {
+  const options = [
+    ...LANGUAGE_OPTIONS.map((o) => ({
+      label: o.label,
+      value: o.value,
+      ...(current && o.value.toLowerCase() === current.toLowerCase() && { default: true }),
+    })),
+    {
+      label: "其他语言 / Other language...",
+      value: CUSTOM_LANG,
+      description: "输入自定义语言名称 / Type any language name",
+    },
+  ];
+  return {
+    type: C_ACTION_ROW,
+    components: [
+      {
+        type: C_STRING_SELECT,
+        custom_id: LANG_SELECT,
+        placeholder: "选择你的偏好语言 / Select your preferred language",
+        options,
+      },
+    ],
+  };
+}
+
+function buildLangModal() {
+  return {
+    type: InteractionResponseType.MODAL,
+    data: {
+      custom_id: LANG_MODAL,
+      title: "Preferred language",
+      components: [
+        {
+          type: C_LABEL,
+          label: "Preferred language",
+          description: "Incoming messages will translate into this language",
+          component: {
+            type: C_TEXT_INPUT,
+            custom_id: "lang",
+            style: 1,
+            required: true,
+            max_length: 30,
+            placeholder: "e.g. Chinese, English, Japanese, Cantonese",
+          },
+        },
+      ],
+    },
   };
 }
 
@@ -447,6 +619,12 @@ function deferredEphemeral(): Response {
   return jsonResponse({
     type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
     data: { flags: InteractionResponseFlags.EPHEMERAL },
+  });
+}
+
+function deferredUpdate(): Response {
+  return jsonResponse({
+    type: InteractionResponseType.DEFERRED_UPDATE_MESSAGE,
   });
 }
 

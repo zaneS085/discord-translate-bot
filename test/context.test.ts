@@ -200,18 +200,13 @@ describe("Decision contract", () => {
     expect(needsDifficultyRouting(base)).toBe(false);
     expect(needsDifficultyRouting({ ...base, hardModel: "gemini-3.1-flash-lite" })).toBe(false);
     expect(needsDifficultyRouting({ ...base, hardModel: "gemini-3.5-flash-lite" })).toBe(true);
-    expect(
-      needsDifficultyRouting({
-        ...base,
-        fastModel: "gemma-4-31b-it",
-        hardModel: "gemini-3.1-flash-lite",
-      }),
-    ).toBe(true);
   });
-  it("bundles hard question into decide() when routed and clips long text in classifyDifficulty()", async () => {
+  it("bundles hard question into decide() using the fixed Decision key and clips long text in classifyDifficulty()", async () => {
     const payloads: any[] = [];
+    const seenKeys: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       payloads.push(JSON.parse(String(init?.body)));
+      seenKeys.push(String((init?.headers as Record<string, string>)["x-goog-api-key"]));
       return Response.json({
         answers: {
           useful: yes,
@@ -222,8 +217,12 @@ describe("Decision contract", () => {
     });
     const conv = buildConversation("11", target, "Great. Just great.", [1, 2, 3, 4].map((n) => msg(n)));
     const langs = { primary: "Chinese", secondary: "English" };
-    const single = { baseUrl: "https://llm.example/v1beta", model: "gemini-3.1-flash-lite", apiKey: "k" };
-    const routed = { ...single, fastModel: "gemma-4-31b-it", hardModel: "gemini-3.5-flash-lite" };
+    const single = { baseUrl: "https://llm.example/v1beta", model: "gemini-3.1-flash-lite", apiKey: "dec-k" };
+    const routed = {
+      ...single,
+      hardModel: "gemini-3.5-flash-lite",
+      apiKeys: ["k1", "k2", "k3"],
+    };
 
     const r1 = await decide(conv, langs, single, signal);
     expect(r1.hard).toBe(false);
@@ -245,6 +244,8 @@ describe("Decision contract", () => {
     const parsedInput = JSON.parse(payloads[2].input);
     expect(Array.from(parsedInput.current.text)).toHaveLength(1500);
     expect(Array.from(parsedInput.context)).toHaveLength(480);
+    // Decision never load-balances across translation keys.
+    expect(seenKeys).toEqual(["dec-k", "dec-k", "dec-k"]);
   });
 });
 

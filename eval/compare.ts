@@ -10,10 +10,13 @@ import type { Usage } from "../src/runtime";
 const langs = { primary: "Chinese", secondary: "English" };
 const live = argv.includes("--live");
 if (live && existsSync(".dev.vars")) loadEnvFile(".dev.vars");
-const apiKey = env.GEMINI_API_KEY || env.LLM_API_KEY || "";
+const apiKey = env.GEMINI_DECISION_API_KEY || env.GEMINI_API_KEY || env.GEMINI_API_KEYS || env.LLM_API_KEY || "";
 if (live && !apiKey) throw new Error("A Gemini API key (GEMINI_API_KEY) is required for --live");
 const cfg = resolveLlmConfig({
-  GEMINI_API_KEY: live ? apiKey : "",
+  GEMINI_DECISION_API_KEY: live ? env.GEMINI_DECISION_API_KEY : "",
+  GEMINI_API_KEY: live ? env.GEMINI_API_KEY : "",
+  GEMINI_API_KEYS: live ? env.GEMINI_API_KEYS : "",
+  LLM_API_KEY: live ? env.LLM_API_KEY : "",
   LLM_BASE_URL: env.LLM_BASE_URL,
   LLM_MODEL: env.LLM_MODEL,
   DECISION_HARD_THRESHOLD: env.DECISION_HARD_THRESHOLD,

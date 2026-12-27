@@ -32,7 +32,28 @@ const commands = [
     description: "Translate text into a target language",
     options: [
       { name: "text", description: "Text to translate", type: 3, required: true, max_length: 4000 },
-      { name: "target", description: "Target language", type: 3, required: false, max_length: 30 },
+      {
+        name: "target",
+        description: "Target language (defaults to English)",
+        type: 3,
+        required: false,
+        max_length: 30,
+      },
+    ],
+    ...scope,
+  },
+  {
+    name: "language",
+    type: 1,
+    description: "Set your preferred translation language",
+    options: [
+      {
+        name: "lang",
+        description: "Preferred language (leave blank to pick from menu)",
+        type: 3,
+        required: false,
+        max_length: 30,
+      },
     ],
     ...scope,
   },
