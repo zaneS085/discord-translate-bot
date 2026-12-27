@@ -27,6 +27,7 @@ import {
   sanitizeLanguage,
   parseApiKeys,
   buildModelChain,
+  hopTimeoutMs,
   resetModelCooldowns,
   type LlmConfig,
 } from "../src/translate";
@@ -429,11 +430,57 @@ describe("translate()", () => {
     expect(await translateReply("ตอบ", "你好", "", cfg)).toBe("你好呀");
   });
 
-  it("strips leading thought tags without injecting Gemma thinkingConfig", async () => {
-    const m = mockGemini("<think>analyze tone</think>\n你好");
-    expect(await translateTo("hello", "Chinese", cfg)).toBe("你好");
-    const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
-    expect(sent.generationConfig.thinkingConfig).toBeUndefined();
+  it("sets MINIMAL thinkingLevel on gemini-3.1-flash-lite only, and strips leading thought tags", async () => {
+    const sentBodies: { url: string; body: any }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      sentBodies.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      return new Response(geminiBody("<think>analyze tone</think>\n你好"), { status: 200 });
+    });
+    const routedCfg: LlmConfig = {
+      baseUrl: "https://llm.example/v1beta",
+      model: "gemini-3.1-flash-lite",
+      hardModel: "gemini-3.5-flash-lite",
+      apiKey: "k1",
+    };
+    expect(await translateTo("hello", "Chinese", routedCfg, { hard: false })).toBe("你好");
+    expect(await translateTo("sarcasm", "Chinese", routedCfg, { hard: true })).toBe("你好");
+    expect(sentBodies[0].url).toContain("gemini-3.1-flash-lite");
+    expect(sentBodies[0].body.generationConfig.thinkingConfig).toEqual({
+      thinkingLevel: "MINIMAL",
+    });
+    expect(sentBodies[1].url).toContain("gemini-3.5-flash-lite");
+    expect(sentBodies[1].body.generationConfig.thinkingConfig).toBeUndefined();
+  });
+
+  it("tightens per-hop timeout when backup targets exist and cools down timed-out targets", async () => {
+    expect(hopTimeoutMs("short", true)).toBe(5_500);
+    expect(hopTimeoutMs("a".repeat(601), true)).toBe(8_000);
+    expect(hopTimeoutMs("short", false)).toBe(18_000);
+
+    const routedCfg: LlmConfig = {
+      baseUrl: "https://llm.example/v1beta",
+      model: "gemini-3.1-flash-lite",
+      hardModel: "gemini-3.5-flash-lite",
+      apiKey: "k1",
+    };
+    const seen: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const model = new URL(String(url)).pathname.split("/models/")[1].replace(":generateContent", "");
+      seen.push(model);
+      if (model === "gemini-3.1-flash-lite") {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      }
+      return new Response(geminiBody("兜底译文"), { status: 200 });
+    });
+
+    // First call times out on 3.1 -> fails over immediately to 3.5 and cools 3.1 for 30s
+    expect(await translateTo("hello", "Chinese", routedCfg, { hard: false })).toBe("兜底译文");
+    expect(seen).toEqual(["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]);
+
+    // Second call within 30s skips cooled 3.1 directly to 3.5!
+    seen.length = 0;
+    expect(await translateTo("hello again", "Chinese", routedCfg, { hard: false })).toBe("兜底译文");
+    expect(seen).toEqual(["gemini-3.5-flash-lite"]);
   });
 
   it("sticks to Key 1 first, fails over to Key 1's other model on 429, then moves to Key 2 once Key 1 is exhausted", async () => {

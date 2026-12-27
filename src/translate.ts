@@ -9,7 +9,11 @@ const REPEAT_RATE_LIMIT_COOLDOWN_MS = 300_000;
 const MAX_COOLDOWN_MS = 900_000;
 const MIN_COOLDOWN_MS = 5_000;
 const OVERLOADED_COOLDOWN_MS = 15_000;
+const TIMEOUT_COOLDOWN_MS = 30_000;
 const AUTH_ERROR_COOLDOWN_MS = 600_000;
+const HOP_TIMEOUT_SHORT_MS = 5_500;
+const HOP_TIMEOUT_LONG_MS = 8_000;
+const LONG_TEXT_CHARS = 600;
 const MAX_FAILOVER_ATTEMPTS = 8;
 
 export interface LlmConfig {
@@ -218,6 +222,24 @@ function clearCooldown(apiKey: string, model: string) {
   badKeyCooldowns.delete(apiKey);
 }
 
+function recordTimeoutCooldown(apiKey: string, model: string) {
+  const id = targetKey(apiKey, model);
+  const prev = targetCooldowns.get(id);
+  targetCooldowns.set(id, {
+    until: Date.now() + TIMEOUT_COOLDOWN_MS,
+    strikes: prev?.strikes ?? 0,
+  });
+}
+
+function wantsMinimalThinking(model: string): boolean {
+  return /^gemini-3\.1-flash-lite\b/i.test(model);
+}
+
+export function hopTimeoutMs(payload: string, hasNext: boolean): number {
+  if (!hasNext) return 18_000;
+  return Array.from(payload).length > LONG_TEXT_CHARS ? HOP_TIMEOUT_LONG_MS : HOP_TIMEOUT_SHORT_MS;
+}
+
 function stripThoughtTags(text: string): string {
   return text
     .replace(/^(?:\s*<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>\s*)+/i, "")
@@ -329,21 +351,25 @@ async function chat(
   const multiKey = getTranslationKeys(cfg).length > 1;
   const multiTarget = targets.length > 1;
   const end = Math.min(cfg.deadline ?? Infinity, Date.now() + 18_000);
-  const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: system }] },
-    contents: [{ role: "user", parts: [{ text: user }] }],
-    generationConfig: { maxOutputTokens: 10000 },
-  });
   let attempts = 0;
 
   for (let i = 0; i < targets.length; i++) {
     const { model, apiKey, keyIndex } = targets[i];
     const hasNext = i < targets.length - 1;
     const url = `${cfg.baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+    const generationConfig: Record<string, unknown> = { maxOutputTokens: 10000 };
+    if (wantsMinimalThinking(model)) {
+      generationConfig.thinkingConfig = { thinkingLevel: "MINIMAL" };
+    }
+    const body = JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [{ role: "user", parts: [{ text: user }] }],
+      generationConfig,
+    });
 
     for (let retry = 0; ; retry++) {
       attempts++;
-      const signal = AbortSignal.timeout(remaining(end, hasNext ? 12_000 : 18_000));
+      const signal = AbortSignal.timeout(remaining(end, hopTimeoutMs(user, hasNext)));
       let res: Response;
       try {
         res = await fetch(url, {
@@ -356,12 +382,23 @@ async function chat(
             "Content-Type": "application/json",
           },
         });
-      } catch {
+      } catch (err) {
+        const timedOut =
+          signal.aborted || (err instanceof Error && err.name === "TimeoutError");
+        if (timedOut) {
+          recordTimeoutCooldown(apiKey, model);
+        }
         if (hasNext && end - Date.now() >= 1500) {
-          console.warn({ stage: "translation", model, keyIndex, status: "network", failover: true });
+          console.warn({
+            stage: "translation",
+            model,
+            keyIndex,
+            status: timedOut ? "timeout" : "network",
+            failover: true,
+          });
           break;
         }
-        if (multiTarget || retry || signal.aborted || end - Date.now() < 1500) {
+        if (multiTarget || retry || timedOut || end - Date.now() < 1500) {
           throw new Error("LLM network");
         }
         continue;
@@ -379,6 +416,7 @@ async function chat(
           (res.status === 429 ||
             res.status >= 500 ||
             res.status === 404 ||
+            (res.status === 400 && wantsMinimalThinking(model)) ||
             (isAuth && multiKey));
         if (canFailover && end - Date.now() >= 1500) {
           console.warn({ stage: "translation", model, keyIndex, status: res.status, failover: true });
