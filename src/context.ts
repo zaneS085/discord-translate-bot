@@ -1,3 +1,25 @@
+export interface Attachment {
+  id?: string;
+  url?: string;
+  proxy_url?: string;
+  content_type?: string;
+  size?: number;
+  filename?: string;
+}
+
+export interface Embed {
+  title?: string;
+  description?: string;
+}
+
+export interface MessageSnapshot {
+  message?: {
+    content?: string;
+    attachments?: Attachment[];
+    embeds?: Embed[];
+  };
+}
+
 export interface Message {
   id: string;
   channel_id: string;
@@ -6,8 +28,18 @@ export interface Message {
   content?: string;
   timestamp: string;
   edited_timestamp?: string | null;
-  author: { id: string; bot?: boolean; system?: boolean };
+  author: {
+    id: string;
+    username?: string;
+    global_name?: string | null;
+    bot?: boolean;
+    system?: boolean;
+  };
+  member?: { nick?: string | null };
   webhook_id?: string;
+  attachments?: Attachment[];
+  embeds?: Embed[];
+  message_snapshots?: MessageSnapshot[];
   message_reference?: {
     message_id?: string;
     channel_id?: string;
@@ -15,6 +47,124 @@ export interface Message {
     type?: number;
   };
   referenced_message?: Message | null;
+}
+
+export interface ImageAttachment {
+  url: string;
+  mimeType: string;
+  size?: number;
+}
+
+export interface ExtractedPayload {
+  text: string;
+  images: ImageAttachment[];
+}
+
+const IMAGE_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/heic",
+  "image/heif",
+]);
+const DISCORD_CDN_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+export const MAX_IMAGES_PER_MESSAGE = 2;
+
+function normalizeImageMime(raw?: string, filename?: string): string | undefined {
+  const base = raw?.split(";")[0].trim().toLowerCase();
+  if (base === "image/jpg") return "image/jpeg";
+  if (base && IMAGE_MIME_TYPES.has(base)) return base;
+  const ext = filename?.split(".").pop()?.toLowerCase();
+  if (ext === "png") return "image/png";
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "webp") return "image/webp";
+  if (ext === "gif") return "image/gif";
+  return undefined;
+}
+
+export function isAllowedImageUrl(raw?: string): raw is string {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && DISCORD_CDN_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function collectImages(list?: Attachment[]): ImageAttachment[] {
+  const out: ImageAttachment[] = [];
+  for (const item of list ?? []) {
+    if (out.length >= MAX_IMAGES_PER_MESSAGE) break;
+    const url = isAllowedImageUrl(item.url)
+      ? item.url
+      : isAllowedImageUrl(item.proxy_url)
+        ? item.proxy_url
+        : undefined;
+    const mimeType = normalizeImageMime(item.content_type, item.filename);
+    if (!url || !mimeType) continue;
+    if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
+    out.push({ url, mimeType, size: item.size });
+  }
+  return out;
+}
+
+function extractEmbedText(embeds?: Embed[]): string[] {
+  const lines: string[] = [];
+  for (const embed of embeds ?? []) {
+    const parts = [embed.title?.trim(), embed.description?.trim()].filter(Boolean);
+    if (parts.length) lines.push(parts.join("\n"));
+  }
+  return lines;
+}
+
+/**
+ * Extract translatable text and valid Discord CDN images from a message,
+ * including forwarded `message_snapshots` and text-only `embeds` fallback.
+ */
+export function extractMessagePayload(msg: Message, maxChars = 4000): ExtractedPayload {
+  const textParts: string[] = [];
+  if (msg.content?.trim()) textParts.push(msg.content.trim());
+  const images = collectImages(msg.attachments);
+
+  for (const snap of msg.message_snapshots ?? []) {
+    const inner = snap.message;
+    if (!inner) continue;
+    if (inner.content?.trim()) textParts.push(inner.content.trim());
+    if (images.length < MAX_IMAGES_PER_MESSAGE) {
+      for (const img of collectImages(inner.attachments)) {
+        if (images.length >= MAX_IMAGES_PER_MESSAGE) break;
+        images.push(img);
+      }
+    }
+  }
+
+  if (!textParts.length && !images.length) {
+    textParts.push(...extractEmbedText(msg.embeds));
+    for (const snap of msg.message_snapshots ?? []) {
+      textParts.push(...extractEmbedText(snap.message?.embeds));
+    }
+  }
+
+  const text = textParts.join("\n\n").slice(0, maxChars);
+  return { text, images };
+}
+
+/** Whether text contains meaningful letters/ideographs beyond pure links, mentions, emoji or digits. */
+export function isTranslatableText(text: string): boolean {
+  const stripped = text
+    .replace(REFERENCES, "")
+    .replace(/<a?:\w+:\d+>/g, "")
+    .trim();
+  return /\p{L}/u.test(stripped);
+}
+
+/** Display name for local Discord rendering only (never sent to LLM). */
+export function displayAuthor(msg: Message): string {
+  const raw = msg.member?.nick || msg.author.global_name || msg.author.username || "User";
+  return raw.replace(/[*_`~|>\\]/g, "").trim().slice(0, 32) || "User";
 }
 
 export interface Line {

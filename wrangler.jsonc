@@ -24,7 +24,7 @@
       "database_id": "16d7c15d-23da-41ff-9058-c9f48d6ea2a1"
     }
   ],
-  "triggers": { "crons": ["*/15 * * * *"] },
+  "triggers": { "crons": ["* * * * *"] },
   "ratelimits": [
     { "name": "USER_LIMIT", "namespace_id": "61734", "simple": { "limit": 3, "period": 10 } }
   ],

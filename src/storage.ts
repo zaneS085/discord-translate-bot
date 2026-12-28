@@ -90,6 +90,69 @@ export async function saveUserLang(db: D1Database, userId: string, primaryLang: 
   if (!result.success) throw new Error("Language preference not saved");
 }
 
+export interface StickyChannel {
+  channel_id: string;
+  guild_id: string;
+  message_id: string | null;
+  updated_at: number;
+}
+
+export async function readStickyChannel(
+  db: D1Database,
+  channelId: string,
+): Promise<StickyChannel | null> {
+  return db
+    .prepare(
+      "SELECT channel_id, guild_id, message_id, updated_at FROM sticky_channels WHERE channel_id = ?",
+    )
+    .bind(channelId)
+    .first<StickyChannel>();
+}
+
+export async function listStickyChannels(db: D1Database, limit = 20): Promise<StickyChannel[]> {
+  const { results } = await db
+    .prepare(
+      "SELECT channel_id, guild_id, message_id, updated_at FROM sticky_channels ORDER BY updated_at ASC LIMIT ?",
+    )
+    .bind(limit)
+    .all<StickyChannel>();
+  return results ?? [];
+}
+
+export async function countGuildStickyChannels(db: D1Database, guildId: string): Promise<number> {
+  const row = await db
+    .prepare("SELECT COUNT(*) AS cnt FROM sticky_channels WHERE guild_id = ?")
+    .bind(guildId)
+    .first<{ cnt: number }>();
+  return Number(row?.cnt ?? 0);
+}
+
+export async function saveStickyChannel(
+  db: D1Database,
+  guildId: string,
+  channelId: string,
+  messageId: string | null,
+) {
+  const result = await db
+    .prepare(
+      `
+    INSERT INTO sticky_channels (channel_id, guild_id, message_id, updated_at)
+    VALUES (?, ?, ?, unixepoch())
+    ON CONFLICT(channel_id) DO UPDATE SET
+      guild_id = excluded.guild_id,
+      message_id = excluded.message_id,
+      updated_at = excluded.updated_at
+  `,
+    )
+    .bind(channelId, guildId, messageId)
+    .run();
+  if (!result.success) throw new Error("Sticky channel not saved");
+}
+
+export async function deleteStickyChannel(db: D1Database, channelId: string) {
+  await db.prepare("DELETE FROM sticky_channels WHERE channel_id = ?").bind(channelId).run();
+}
+
 export async function cleanup(db: D1Database) {
   await db.batch([
     db.prepare("DELETE FROM reply_context WHERE expires_at <= unixepoch()"),

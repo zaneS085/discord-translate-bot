@@ -2,8 +2,10 @@
 
 Cloudflare Worker 接收服务器内的 Discord 交互。用户主动触发翻译，只有调用者可见。Bot 不监听全部消息，不需要常驻 Gateway。
 
-- **首次使用强制选择偏好语言**。新用户第一次点击 **Translate** 或使用 **`/translate`** 时，会先弹出私密语言选择器（支持常见 16 种语言及自定义语言输入），保存到 D1 的 `user_prefs` 表。设置后，右键 **Translate** 会直接翻译成你的偏好语言（保留已是该语言的部分，不再双向翻转）；点击 **✍️ Translate a reply** 默认回复为原消息对应的语言；`/translate` 不填目标语言时默认翻为 English（英语用户默认翻为服务器主语言 Chinese）。随时可通过译文下的 **🌐 Language** 按钮或 **`/language`** 命令修改。
-- **右键消息 → Apps → Translate**。直接将整条消息翻译为用户的偏好语言。启用上下文的频道由 Gemini Decision 2 在单次请求中同时完成上下文筛选和两档难度判断；未启用上下文时仅做轻量化难度判断，自动路由到常规档（Gemini 3.1 Flash Lite）或困难档（Gemini 3.5 Flash Lite）。
+- **首次使用强制选择偏好语言**。新用户第一次点击 **Translate** 或使用 **`/translate`**、**`/recent`**、**`/pick`** 时，会先弹出私密语言选择器（支持常见 16 种语言及自定义语言输入），保存到 D1 的 `user_prefs` 表。设置后，右键 **Translate** 会直接翻译成你的偏好语言；点击 **✍️ Translate a reply** 默认回复为原消息对应的语言；`/translate` 不填目标语言时默认翻为 English（英语用户默认翻为服务器主语言 Chinese）。随时可通过译文下的 **🌐 Language** 按钮或 **`/language`** 命令修改。
+- **右键消息 → Apps → Translate**。直接将整条消息翻译为用户的偏好语言，支持纯文字、**图片/截图/梗图**（多模态 OCR 翻译，单图 ≤ 4 MB，最多 2 张）、**Discord 转发消息**及 Embed 文本。译文下方提供 **✍️ Translate a reply**、**💡 Explain**（按需解释黑话/缩写/语气）、**⬇️ Next 5**（顺着往下连翻 5 条）和 **🌐 Language** 四个私密按钮。
+- **`/recent [count]`**。一键将频道最近 2～20 条（默认 10 条）短句打包为一次请求连贯翻译，自动过滤纯表情/纯链接，底部带 **⬆️ Earlier N** 按钮继续往上爬楼。
+- **`/pick`**。弹出 Discord 原生多选菜单（列出最近 20 条消息），可任意勾选 1～10 条一次性打包翻译。
 - **Translate a reply**。点击按钮后可以编辑或清空原文，填写回复草稿。目标语言留空时自动翻译为原消息对应的语言（混合语言时优先选择非回复方语言）。两者都为空时需指定语言。
 - **`/translate text:… target:…`**。直接翻译草稿，未填 `target` 时默认译为 English（英语用户默认翻为服务器主语言）。不会附带频道历史。
 - **`/language [lang:…]`**。查看或修改个人偏好语言。
@@ -40,7 +42,7 @@ npx wrangler deploy --dry-run --outdir dist
 | `GEMINI_DECISION_API_KEY` | 可选，单独指定给 `gemini-decision-2` 的固定单密钥（不做负载均衡；未填时默认固定使用第一个密钥） |
 | `REPLY_SECRET` | 独立随机值，建议至少 32 个随机字节。可通过密码管理器生成。轮换后旧按钮无法恢复原文 |
 
-先运行 `npm run register -- --link-only` 获取安装链接。完成安装后执行 `npm run register`，向测试服务器逐条注册这三个命令（`Translate`、`/translate`、`/language`）。准备推广到所有安装服务器时才用 `npm run register -- --global`。脚本会更新同名同类型命令，保留其他命令。完成全局注册后可在开发者工具中移除测试服务器的同名覆盖项。
+先运行 `npm run register -- --link-only` 获取安装链接。完成安装后执行 `npm run register`，向测试服务器逐条注册这五个命令（`Translate`、`/translate`、`/recent`、`/pick`、`/language`）。准备推广到所有安装服务器时才用 `npm run register -- --global`。脚本会更新同名同类型命令，保留其他命令。完成全局注册后可在开发者工具中移除测试服务器的同名覆盖项。
 
 ### 2. 配置上下文
 

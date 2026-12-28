@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildConversation, protectText, selectedContext, type Message } from "../src/context";
+import {
+  buildConversation,
+  extractMessagePayload,
+  isTranslatableText,
+  protectText,
+  selectedContext,
+  type Message,
+} from "../src/context";
 import {
   classifyDifficulty,
   combinations,
@@ -8,7 +15,7 @@ import {
   selectDifficulty,
   selectEvidence,
 } from "../src/decision";
-import { collectHistory, isGuildInteraction } from "../src/discord";
+import { collectHistory, fetchBatchMessages, isGuildInteraction } from "../src/discord";
 
 const now = Date.parse("2026-01-01T10:00:00Z");
 function msg(n: number, patch: Partial<Message> = {}): Message {
@@ -254,4 +261,107 @@ it("round-trips links and Discord mentions without sending IDs or clobbering lit
   const protectedText = protectText(original);
   expect(protectedText.text).not.toMatch(/12345|345|456|example/);
   expect(protectedText.restore(protectedText.text)).toBe(original);
+});
+
+describe("extractMessagePayload, isTranslatableText and fetchBatchMessages", () => {
+  it("extracts forwarded snapshots, embeds fallback, and only safe Discord CDN images under 4MB", () => {
+    const forwarded = msg(20, {
+      content: "",
+      message_snapshots: [
+        {
+          message: {
+            content: "Forwarded meme caption",
+            attachments: [
+              {
+                url: "https://cdn.discordapp.com/attachments/1/2/meme.png",
+                content_type: "image/png",
+                size: 50_000,
+              },
+              {
+                url: "https://evil.example/ssrf.png",
+                content_type: "image/png",
+                size: 1000,
+              },
+              {
+                url: "https://media.discordapp.net/attachments/1/2/huge.jpg",
+                content_type: "image/jpeg",
+                size: 5 * 1024 * 1024,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(extractMessagePayload(forwarded)).toEqual({
+      text: "Forwarded meme caption",
+      images: [
+        {
+          url: "https://cdn.discordapp.com/attachments/1/2/meme.png",
+          mimeType: "image/png",
+          size: 50_000,
+        },
+      ],
+    });
+
+    const embedOnly = msg(21, {
+      content: "",
+      embeds: [{ title: "Patch Notes", description: "Fixed crash" }],
+    });
+    expect(extractMessagePayload(embedOnly)).toEqual({
+      text: "Patch Notes\nFixed crash",
+      images: [],
+    });
+  });
+
+  it("filters pure emoji/URL/mention noise while keeping short slang like hhhhh and fr", () => {
+    expect(isTranslatableText("😂😂😂")).toBe(false);
+    expect(isTranslatableText("https://example.com <@123> <:pepe:999> 12345")).toBe(false);
+    expect(isTranslatableText("hhhhh")).toBe(true);
+    expect(isTranslatableText("fr")).toBe(true);
+    expect(isTranslatableText("草")).toBe(true);
+  });
+
+  it("fetches chronological batch messages for recent, after, and selectedIds with permission checks", async () => {
+    // Denied without permissions
+    expect(
+      await fetchBatchMessages(
+        { ...interaction, app_permissions: "1024" },
+        env,
+        { limit: 5 },
+        signal,
+      ),
+    ).toBeNull();
+
+    // Filters bots & emoji-only messages, returns closest 2 after anchor
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json([
+        msg(14, { content: "Fourth" }),
+        msg(13, { content: "😂😂" }),
+        msg(12, { content: "Bot msg", author: { id: "b1", bot: true } }),
+        msg(11, { content: "First after" }),
+      ]),
+    );
+    const afterRows = await fetchBatchMessages(
+      interaction,
+      env,
+      { after: "10", limit: 2 },
+      signal,
+    );
+    expect(afterRows?.map((r) => [r.id, r.text])).toEqual([
+      ["11", "First after"],
+      ["14", "Fourth"],
+    ]);
+
+    // Supports selectedIds for /pick
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json([msg(23, { content: "C" }), msg(22, { content: "B" }), msg(21, { content: "A" })]),
+    );
+    const picked = await fetchBatchMessages(
+      interaction,
+      env,
+      { before: "24", limit: 2, selectedIds: new Set(["21", "23"]) },
+      signal,
+    );
+    expect(picked?.map((r) => r.id)).toEqual(["21", "23"]);
+  });
 });

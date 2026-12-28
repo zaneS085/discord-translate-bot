@@ -43,6 +43,28 @@ const commands = [
     ...scope,
   },
   {
+    name: "recent",
+    type: 1,
+    description: "Translate recent channel messages together",
+    options: [
+      {
+        name: "count",
+        description: "How many recent messages to translate (2-20, default 10)",
+        type: 4,
+        required: false,
+        min_value: 2,
+        max_value: 20,
+      },
+    ],
+    ...scope,
+  },
+  {
+    name: "pick",
+    type: 1,
+    description: "Pick multiple recent messages to translate together",
+    ...scope,
+  },
+  {
     name: "language",
     type: 1,
     description: "Set your preferred translation language",
@@ -57,6 +79,33 @@ const commands = [
     ],
     ...scope,
   },
+  {
+    name: "panel",
+    type: 1,
+    description: "Post a quick-translate button panel in this channel (admins/mods)",
+    default_member_permissions: "16",
+    ...scope,
+  },
+  {
+    name: "sticky",
+    type: 1,
+    description: "Toggle an auto-sticky quick-translate bar at the bottom of this channel",
+    default_member_permissions: "16",
+    options: [
+      {
+        name: "action",
+        description: "Turn sticky bar on, off, or check status",
+        type: 3,
+        required: false,
+        choices: [
+          { name: "on", value: "on" },
+          { name: "off", value: "off" },
+          { name: "status", value: "status" },
+        ],
+      },
+    ],
+    ...scope,
+  },
 ];
 
 const url = new URL("https://discord.com/oauth2/authorize");
@@ -64,7 +113,7 @@ url.search = new URLSearchParams({
   client_id: APP_ID,
   integration_type: "0",
   scope: "bot applications.commands",
-  permissions: String((1 << 10) | (1 << 16)), // VIEW_CHANNEL + READ_MESSAGE_HISTORY
+  permissions: String((1n << 10n) | (1n << 11n) | (1n << 16n) | (1n << 38n)), // VIEW_CHANNEL + SEND_MESSAGES + READ_MESSAGE_HISTORY + SEND_MESSAGES_IN_THREADS
   ...(!global && guild ? { guild_id: guild } : {}),
 }).toString();
 console.log("Guild installation URL", url.href);

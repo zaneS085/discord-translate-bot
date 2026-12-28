@@ -10,17 +10,20 @@ import { readFileSync } from "node:fs";
 import { Miniflare } from "miniflare";
 import {
   cleanup,
+  readStickyChannel,
   readUserLang,
   reserveTranslation,
   saveReply,
   saveUserLang,
 } from "../src/storage";
 import { verifyKey } from "discord-interactions";
-import worker, { type Env } from "../src/index";
+import worker, { syncStickyChannels, type Env } from "../src/index";
 import {
   translateAuto,
   translateTo,
   translateReply,
+  translateBatch,
+  explainMessage,
   resolveLlmConfig,
   resolveLangConfig,
   resolveUserLangConfig,
@@ -60,7 +63,11 @@ beforeAll(async () => {
     d1Databases: ["DB"],
   });
   env.DB = (await mf.getD1Database("DB")) as unknown as D1Database;
-  for (const file of ["migrations/0001_reply_context.sql", "migrations/0002_user_prefs.sql"]) {
+  for (const file of [
+    "migrations/0001_reply_context.sql",
+    "migrations/0002_user_prefs.sql",
+    "migrations/0003_sticky_channels.sql",
+  ]) {
     const migration = readFileSync(file, "utf8");
     for (const sql of migration.split(";")) if (sql.trim()) await env.DB.prepare(sql).run();
   }
@@ -454,6 +461,7 @@ describe("translate()", () => {
 
   it("tightens per-hop timeout when backup targets exist and cools down timed-out targets", async () => {
     expect(hopTimeoutMs("short", true)).toBe(5_500);
+    expect(hopTimeoutMs("short", true, true)).toBe(8_000);
     expect(hopTimeoutMs("a".repeat(601), true)).toBe(8_000);
     expect(hopTimeoutMs("short", false)).toBe(18_000);
 
@@ -605,6 +613,46 @@ describe("translate()", () => {
     seen.length = 0;
     expect(await translateTo("hi 2", "Chinese", multiKeyCfg, { hard: true })).toBe("ok");
     expect(seen).toEqual([{ model: "gemini-3.5-flash-lite", key: "good-k2" }]);
+  });
+
+  it("translateAuto supports multimodal inlineData images and translateBatch parses JSON maps", async () => {
+    const m = mockGemini("图里写着：你好");
+    const out = await translateAuto(
+      "",
+      { primary: "Chinese", secondary: "English" },
+      cfg,
+      undefined,
+      { hard: false },
+      [{ mimeType: "image/png", data: "aGVsbG8=" }],
+    );
+    expect(out).toBe("图里写着：你好");
+    const sent = JSON.parse((m.mock.calls[0][1] as RequestInit).body as string);
+    expect(sent.contents[0].parts[1]).toEqual({
+      inlineData: { mimeType: "image/png", data: "aGVsbG8=" },
+    });
+
+    vi.restoreAllMocks();
+    mockGemini('```json\n{"1":"等等","2":"真的吗"}\n```');
+    const batch = await translateBatch(
+      [
+        { id: "1", speaker: "A", text: "wait" },
+        { id: "2", speaker: "B", text: "really?", reply_to: "1" },
+      ],
+      "Chinese",
+      cfg,
+    );
+    expect(batch?.get("1")).toBe("等等");
+    expect(batch?.get("2")).toBe("真的吗");
+
+    vi.restoreAllMocks();
+    const expMock = mockGemini("• hhhhh 表示哈哈哈");
+    const exp = await explainMessage("hhhhh", "哈哈哈", "Chinese", {
+      ...cfg,
+      model: "gemini-3.1-flash-lite",
+      hardModel: "gemini-3.5-flash-lite",
+    });
+    expect(exp).toContain("hhhhh");
+    expect(String(expMock.mock.calls[0][0])).toContain("gemini-3.5-flash-lite");
   });
 });
 
@@ -1271,5 +1319,510 @@ describe("first-time user language onboarding", () => {
       (o: any) => o.value === "Japanese",
     );
     expect(jpOpt.default).toBe(true);
+  });
+});
+
+describe("batch, multi-select, image, forward, and explain features", () => {
+  const permInteraction = {
+    member: { user: { id: "33" }, permissions: "66560" },
+    app_permissions: "66560",
+    channel: { id: "22", type: 0 },
+  };
+  const withBot = { ...env, DISCORD_BOT_TOKEN: "bot-secret" };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    resetModelCooldowns();
+    vi.mocked(verifyKey).mockResolvedValue(true);
+    withBot.DB = env.DB;
+  });
+
+  it("translates image-only and forwarded messages via right-click Translate", async () => {
+    let llmBody: any;
+    let patchBody: any;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const s = String(url);
+      if (s.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { "Content-Length": "4" },
+        });
+      }
+      if (s.includes(":generateContent")) {
+        llmBody = JSON.parse(String(init?.body));
+        return new Response(geminiBody("图片里的文字"), { status: 200 });
+      }
+      patchBody = JSON.parse(String(init?.body));
+      return Response.json({});
+    });
+
+    const ctx1 = makeCtx();
+    await worker.fetch(
+      post({
+        ...permInteraction,
+        type: 2,
+        data: {
+          type: 3,
+          name: "Translate",
+          target_id: "501",
+          resolved: {
+            messages: {
+              "501": {
+                id: "501",
+                channel_id: "22",
+                content: "",
+                attachments: [
+                  {
+                    url: "https://cdn.discordapp.com/attachments/1/2/meme.png",
+                    content_type: "image/png",
+                    size: 4,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      }),
+      withBot,
+      ctx1.ctx,
+    );
+    await ctx1.settle();
+    expect(llmBody.contents[0].parts[1].inlineData.mimeType).toBe("image/png");
+    expect(patchBody.content).toBe("图片里的文字");
+    const btnIds = patchBody.components[0].components.map((c: any) => c.custom_id);
+    expect(btnIds[0]).toMatch(/^open_reply:/);
+    expect(btnIds[1]).toMatch(/^explain:/);
+    expect(btnIds[2]).toBe("next_msgs:501");
+    expect(btnIds[3]).toBe("open_lang");
+  });
+
+  it("handles /recent, pagination, Next 5, /pick multi-select, and 💡 Explain", async () => {
+    const patches: any[] = [];
+    const seenUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const s = String(url);
+      seenUrls.push(new URL(s).pathname + new URL(s).search);
+      if (s.includes("/channels/22/messages")) {
+        return Response.json([
+          {
+            id: "203",
+            channel_id: "22",
+            type: 19,
+            content: "fr lmaooo",
+            timestamp: "2026-01-01T10:02:00Z",
+            author: { id: "u2", global_name: "Carlos" },
+            message_reference: { message_id: "201" },
+          },
+          {
+            id: "202",
+            channel_id: "22",
+            type: 0,
+            content: "😂😂",
+            timestamp: "2026-01-01T10:01:00Z",
+            author: { id: "u3", username: "emoji" },
+          },
+          {
+            id: "201",
+            channel_id: "22",
+            type: 0,
+            content: "wait really?",
+            timestamp: "2026-01-01T10:00:00Z",
+            author: { id: "u1", username: "alice" },
+          },
+        ]);
+      }
+      if (s.includes(":generateContent")) {
+        const body = JSON.parse(String(init?.body));
+        const text = body.contents[0].parts[0].text;
+        if (text.includes("original")) {
+          return new Response(geminiBody("• fr = 真的\n• lmaooo = 笑死"), { status: 200 });
+        }
+        return new Response(geminiBody('{"1":"等等真的吗？","2":"真的笑死"}'), { status: 200 });
+      }
+      patches.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    });
+
+    // 1) /recent translates messages in one batch and renders speaker + reply + Earlier button
+    const ctx1 = makeCtx();
+    await worker.fetch(
+      post({
+        ...permInteraction,
+        type: 2,
+        data: { type: 1, name: "recent", options: [{ name: "count", value: 5 }] },
+      }),
+      withBot,
+      ctx1.ctx,
+    );
+    await ctx1.settle();
+    expect(patches[0].content).toContain("**alice**: 等等真的吗？");
+    expect(patches[0].content).toContain("**Carlos** *(↩ alice)*: 真的笑死");
+    expect(patches[0].components[0].components[0].custom_id).toBe("recent_before:201:5");
+
+    // 2) /pick shows multi-select menu (min_values=1, max_values=2)
+    patches.length = 0;
+    const ctx2 = makeCtx();
+    await worker.fetch(
+      post({ ...permInteraction, type: 2, data: { type: 1, name: "pick" } }),
+      withBot,
+      ctx2.ctx,
+    );
+    await ctx2.settle();
+    const select = patches[0].components[0].components[0];
+    expect(select.custom_id).toBe("pick_msgs");
+    expect(select.min_values).toBe(1);
+    expect(select.max_values).toBe(2);
+    expect(select.options.map((o: any) => o.value)).toEqual(["201", "203"]);
+
+    // 3) Submitting pick_msgs returns DEFERRED_UPDATE_MESSAGE (type 6) and translates selected IDs
+    patches.length = 0;
+    const ctx3 = makeCtx();
+    const pickRes = await worker.fetch(
+      post({
+        ...permInteraction,
+        type: 3,
+        data: { custom_id: "pick_msgs", values: ["203", "201"] },
+      }),
+      withBot,
+      ctx3.ctx,
+    );
+    expect(await pickRes.json()).toEqual({ type: 6 });
+    await ctx3.settle();
+    expect(patches[0].content).toContain("**Carlos** *(↩ alice)*: 真的笑死");
+
+    // 4) Clicking Next 5 fetches ?after=...
+    patches.length = 0;
+    seenUrls.length = 0;
+    const ctx4 = makeCtx();
+    await worker.fetch(
+      post({ ...permInteraction, type: 3, data: { custom_id: "next_msgs:200" } }),
+      withBot,
+      ctx4.ctx,
+    );
+    await ctx4.settle();
+    expect(seenUrls.some((u) => u.includes("after=200"))).toBe(true);
+    expect(patches[0].components[0].components[0].custom_id).toBe("next_msgs:203");
+
+    // 5) Clicking 💡 Explain explains slang from D1 record (scoped to caller only)
+    const uuid = await saveReply(env, server, { original: "fr lmaooo", translation: "真的笑死" });
+    patches.length = 0;
+    const ctx5 = makeCtx();
+    await worker.fetch(
+      post({ ...permInteraction, type: 3, data: { custom_id: "explain:" + uuid } }),
+      withBot,
+      ctx5.ctx,
+    );
+    await ctx5.settle();
+    expect(patches[0].content).toContain("💡");
+    expect(patches[0].content).toContain("真的");
+
+    // Another user cannot read someone else's explain record
+    patches.length = 0;
+    const ctx6 = makeCtx();
+    await worker.fetch(
+      post({
+        ...permInteraction,
+        member: { user: { id: "999" }, permissions: "66560" },
+        type: 3,
+        data: { custom_id: "explain:" + uuid },
+      }),
+      withBot,
+      ctx6.ctx,
+    );
+    await ctx6.settle();
+    expect(patches[0].content).not.toContain("真的");
+  });
+});
+
+describe("quick translate panel (/panel) and auto-sticky bar (/sticky + cron)", () => {
+  const adminWithSend = {
+    ...server,
+    channel: { id: "22", type: 0 },
+    member: { user: { id: "33" }, permissions: String((1n << 4n) | (1n << 10n) | (1n << 16n)) }, // MANAGE_CHANNELS + READ
+    app_permissions: String((1n << 10n) | (1n << 11n) | (1n << 16n)), // VIEW + SEND + READ_HISTORY
+  };
+  const adminWithoutSend = {
+    ...adminWithSend,
+    app_permissions: String((1n << 10n) | (1n << 16n)), // no SEND_MESSAGES
+  };
+  const regularMember = {
+    ...adminWithSend,
+    member: { user: { id: "33" }, permissions: String((1n << 10n) | (1n << 16n)) },
+  };
+
+  it("enforces moderator permission on /panel and falls back when bot lacks Send Messages", async () => {
+    const withBot: Env = { ...env, DISCORD_BOT_TOKEN: "bot-tok" };
+
+    // Regular member is rejected ephemerally
+    const denied = await worker.fetch(
+      post({ ...regularMember, type: 2, data: { type: 1, name: "panel" } }),
+      withBot,
+      makeCtx().ctx,
+    );
+    const deniedJson = await denied.json<any>();
+    expect(deniedJson.data.flags).toBe(64);
+    expect(deniedJson.data.content).toContain("管理员");
+
+    // Admin when bot lacks Send Messages gets a public interaction response with 4 buttons
+    const fallback = await worker.fetch(
+      post({ ...adminWithoutSend, type: 2, data: { type: 1, name: "panel" } }),
+      withBot,
+      makeCtx().ctx,
+    );
+    const fbJson = await fallback.json<any>();
+    expect(fbJson.type).toBe(4);
+    expect(fbJson.data.flags).toBeUndefined();
+    expect(fbJson.data.components[0].components.map((b: any) => b.custom_id)).toEqual([
+      "panel_recent:10",
+      "panel_pick",
+      "panel_draft",
+      "open_lang",
+    ]);
+
+    // Admin when bot has Send Messages posts a clean standalone message and replies ephemerally
+    const postedBodies: any[] = [];
+    const patches: any[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/channels/22/messages") && init?.method === "POST") {
+        postedBodies.push(JSON.parse(String(init.body)));
+        return Response.json({ id: "900" });
+      }
+      patches.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    });
+    const ctx = makeCtx();
+    const res = await worker.fetch(
+      post({ ...adminWithSend, type: 2, data: { type: 1, name: "panel" } }),
+      withBot,
+      ctx.ctx,
+    );
+    expect(await res.json()).toEqual({ type: 5, data: { flags: 64 } });
+    await ctx.settle();
+    expect(postedBodies).toHaveLength(1);
+    expect(postedBodies[0].components[0].components[0].custom_id).toBe("panel_recent:10");
+    expect(patches[0].content).toContain("已在本频道发送快捷翻译面板");
+  });
+
+  it("handles panel quick buttons (recent, pick, draft modal submit) ephemerally", async () => {
+    const withBot: Env = { ...env, DISCORD_BOT_TOKEN: "bot-tok" };
+    await saveUserLang(env.DB, "33", "Chinese");
+
+    // Clicking panel_draft opens draft modal directly (type 9)
+    const modalRes = await worker.fetch(
+      post({ ...regularMember, type: 3, data: { custom_id: "panel_draft" } }),
+      withBot,
+      makeCtx().ctx,
+    );
+    const modalJson = await modalRes.json<any>();
+    expect(modalJson.type).toBe(9);
+    expect(modalJson.data.custom_id).toBe("draftmodal");
+
+    // Submitting draftmodal translates into user's secondary language (English) ephemerally
+    const patches: any[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes(":generateContent")) {
+        return new Response(geminiBody("Hello everyone!"), { status: 200 });
+      }
+      if (url.includes("/channels/22/messages")) {
+        return Response.json([
+          {
+            id: "501",
+            channel_id: "22",
+            type: 0,
+            content: "Good morning!",
+            timestamp: new Date(1700000001000).toISOString(),
+            author: { id: "u1", username: "Bob" },
+          },
+        ]);
+      }
+      patches.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    });
+    const ctx1 = makeCtx();
+    const submitRes = await worker.fetch(
+      post({
+        ...regularMember,
+        type: 5,
+        data: {
+          custom_id: "draftmodal",
+          components: [
+            { component: { custom_id: "text", value: "大家好！" } },
+            { component: { custom_id: "lang", value: "" } },
+          ],
+        },
+      }),
+      withBot,
+      ctx1.ctx,
+    );
+    expect(await submitRes.json()).toEqual({ type: 5, data: { flags: 64 } });
+    await ctx1.settle();
+    expect(patches[0].content).toBe("Hello everyone!");
+
+    // Clicking panel_recent:5 translates recent messages ephemerally
+    patches.length = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes(":generateContent")) {
+        return new Response(geminiBody('{"1":"早上好！"}'), { status: 200 });
+      }
+      if (url.includes("/channels/22/messages")) {
+        return Response.json([
+          {
+            id: "501",
+            channel_id: "22",
+            type: 0,
+            content: "Good morning!",
+            timestamp: new Date(1700000001000).toISOString(),
+            author: { id: "u1", username: "Bob" },
+          },
+        ]);
+      }
+      patches.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    });
+    const ctx2 = makeCtx();
+    await worker.fetch(
+      post({ ...regularMember, type: 3, data: { custom_id: "panel_recent:5" } }),
+      withBot,
+      ctx2.ctx,
+    );
+    await ctx2.settle();
+    expect(patches[0].content).toContain("**Bob**: 早上好！");
+  });
+
+  it("manages /sticky on|status|off and bumps sticky bars via 1-minute cron without touching /panel", async () => {
+    const withBot: Env = { ...env, DISCORD_BOT_TOKEN: "bot-tok" };
+    await env.DB.prepare("DELETE FROM sticky_channels").run();
+
+    // Missing Send Messages permission is reported cleanly
+    const patches: any[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      patches.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    });
+    const ctxPerm = makeCtx();
+    await worker.fetch(
+      post({
+        ...adminWithoutSend,
+        type: 2,
+        data: { type: 1, name: "sticky", options: [{ name: "action", value: "on" }] },
+      }),
+      withBot,
+      ctxPerm.ctx,
+    );
+    await ctxPerm.settle();
+    expect(patches[0].content).toContain("Send Messages");
+    expect(await readStickyChannel(env.DB, "22")).toBeNull();
+
+    // /sticky on posts initial sticky bar and saves in D1
+    const deleted: string[] = [];
+    const posted: any[] = [];
+    let nextId = 800;
+    let latestTop: any[] = [];
+    let latestStatus = 200;
+    patches.length = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/channels/22/messages?limit=1")) {
+        return new Response(JSON.stringify(latestTop), { status: latestStatus });
+      }
+      if (url.endsWith("/channels/22/messages") && init?.method === "POST") {
+        posted.push(JSON.parse(String(init.body)));
+        return Response.json({ id: String(++nextId) });
+      }
+      if (init?.method === "DELETE" && url.includes("/channels/22/messages/")) {
+        deleted.push(url.split("/").pop()!);
+        return new Response(null, { status: 204 });
+      }
+      patches.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    });
+
+    const ctxOn = makeCtx();
+    await worker.fetch(
+      post({
+        ...adminWithSend,
+        type: 2,
+        data: { type: 1, name: "sticky", options: [{ name: "action", value: "on" }] },
+      }),
+      withBot,
+      ctxOn.ctx,
+    );
+    await ctxOn.settle();
+    expect(posted).toHaveLength(1);
+    expect(posted[0].components[0].components[0].custom_id).toBe("panel_recent:5");
+    expect((await readStickyChannel(env.DB, "22"))?.message_id).toBe("801");
+
+    // Cron when sticky 801 is already at bottom -> skips (0 deletes, 0 posts)
+    latestTop = [{ id: "801", author: { id: "44" }, components: posted[0].components }];
+    expect(await syncStickyChannels(withBot)).toEqual({ checked: 1, bumped: 0, removed: 0 });
+    expect(deleted).toHaveLength(0);
+    expect(posted).toHaveLength(1);
+
+    // Cron when a permanent /panel card is at bottom -> skips and NEVER overwrites message_id 801
+    latestTop = [
+      {
+        id: "805",
+        author: { id: "44" },
+        components: [{ components: [{ custom_id: "panel_recent:10" }] }],
+      },
+    ];
+    expect(await syncStickyChannels(withBot)).toEqual({ checked: 1, bumped: 0, removed: 0 });
+    expect((await readStickyChannel(env.DB, "22"))?.message_id).toBe("801");
+
+    // Cron when a human posts message 810 -> deletes old 801 and posts new 802
+    latestTop = [{ id: "810", author: { id: "u9" }, components: [] }];
+    expect(await syncStickyChannels(withBot)).toEqual({ checked: 1, bumped: 1, removed: 0 });
+    expect(deleted).toEqual(["801"]);
+    expect(posted).toHaveLength(2);
+    expect((await readStickyChannel(env.DB, "22"))?.message_id).toBe("802");
+
+    // /sticky status reports enabled
+    patches.length = 0;
+    const ctxStatus = makeCtx();
+    await worker.fetch(
+      post({ ...adminWithSend, type: 2, data: { type: 1, name: "sticky" } }),
+      withBot,
+      ctxStatus.ctx,
+    );
+    await ctxStatus.settle();
+    expect(patches[0].content).toContain("开启");
+    expect(patches[0].content).toContain("1/10");
+
+    // Cron on 403/404 auto-removes channel to avoid invalid-request loops
+    latestStatus = 403;
+    expect(await syncStickyChannels(withBot)).toEqual({ checked: 1, bumped: 0, removed: 1 });
+    expect(await readStickyChannel(env.DB, "22")).toBeNull();
+
+    // Re-enable and verify /sticky off cleans up D1 and deletes message
+    latestStatus = 200;
+    const ctxOn2 = makeCtx();
+    await worker.fetch(
+      post({
+        ...adminWithSend,
+        type: 2,
+        data: { type: 1, name: "sticky", options: [{ name: "action", value: "on" }] },
+      }),
+      withBot,
+      ctxOn2.ctx,
+    );
+    await ctxOn2.settle();
+    expect((await readStickyChannel(env.DB, "22"))?.message_id).toBe("803");
+
+    const ctxOff = makeCtx();
+    await worker.fetch(
+      post({
+        ...adminWithSend,
+        type: 2,
+        data: { type: 1, name: "sticky", options: [{ name: "action", value: "off" }] },
+      }),
+      withBot,
+      ctxOff.ctx,
+    );
+    await ctxOff.settle();
+    expect(await readStickyChannel(env.DB, "22")).toBeNull();
+    expect(deleted).toContain("803");
   });
 });

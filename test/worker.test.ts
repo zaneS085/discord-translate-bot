@@ -359,3 +359,126 @@ it("load-balances translations across multiple API keys with two-tier routing wh
     await mf.dispose();
   }
 }, 15000);
+
+it("supports /pick multi-select batch translation and 💡 Explain inside the real Miniflare Worker", async () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const script = buildSync({
+    entryPoints: ["src/index.ts"],
+    write: false,
+    bundle: true,
+    format: "esm",
+    platform: "browser",
+  }).outputFiles[0].text;
+  let sent: any;
+  const mf = new Miniflare({
+    script,
+    modules: true,
+    compatibilityDate: "2026-06-12",
+    compatibilityFlags: ["nodejs_compat"],
+    d1Databases: ["DB"],
+    ratelimits: { USER_LIMIT: { simple: { limit: 10, period: 10 } } },
+    bindings: {
+      DISCORD_PUBLIC_KEY: Buffer.from(publicKey.export({ format: "jwk" }).x!, "base64url").toString(
+        "hex",
+      ),
+      DISCORD_APP_ID: "44",
+      DISCORD_BOT_TOKEN: "bot-secret",
+      GEMINI_API_KEY: "ai-secret",
+      LLM_MODEL: "gemini-3.1-flash-lite",
+      LLM_HARD_MODEL: "gemini-3.5-flash-lite",
+      PRIMARY_LANG: "Chinese",
+      REPLY_SECRET: "test-secret",
+      GUILD_DAILY_LIMIT: "10",
+    },
+    outboundService: async (req: LocalRequest) => {
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname.includes("/channels/22/messages")) {
+        return LocalResponse.json([
+          {
+            id: "302",
+            channel_id: "22",
+            type: 19,
+            content: "fr lmaooo",
+            timestamp: new Date(1700000002000).toISOString(),
+            author: { id: "u2", global_name: "Carlos" },
+            message_reference: { message_id: "301" },
+          },
+          {
+            id: "301",
+            channel_id: "22",
+            type: 0,
+            content: "wait really?",
+            timestamp: new Date(1700000001000).toISOString(),
+            author: { id: "u1", username: "Alice" },
+          },
+        ]);
+      }
+      if (url.pathname.endsWith(":generateContent")) {
+        return LocalResponse.json({
+          candidates: [
+            {
+              content: { parts: [{ text: '{"1":"等等真的吗？","2":"真的笑死"}' }] },
+              finishReason: "STOP",
+            },
+          ],
+          usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 15 },
+        });
+      }
+      if (req.method === "PATCH") {
+        sent = await req.json();
+        return LocalResponse.json({});
+      }
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+
+  const invoke = async (type: number, data: unknown) => {
+    sent = undefined;
+    const body = JSON.stringify({
+      type,
+      data,
+      guild_id: "11",
+      channel_id: "22",
+      token: "tok",
+      channel: { id: "22", type: 0 },
+      member: { user: { id: "33" }, permissions: "66560" },
+      app_permissions: "66560",
+      authorizing_integration_owners: { "0": "11" },
+    });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const signature = sign(null, Buffer.from(ts + body), privateKey).toString("hex");
+    return mf.dispatchFetch("https://bot.example/", {
+      method: "POST",
+      body,
+      headers: { "X-Signature-Ed25519": signature, "X-Signature-Timestamp": ts },
+    });
+  };
+
+  try {
+    const db = await mf.getD1Database("DB");
+    for (const file of ["migrations/0001_reply_context.sql", "migrations/0002_user_prefs.sql"]) {
+      for (const sql of readFileSync(file, "utf8").split(";")) {
+        if (sql.trim()) await db.prepare(sql).run();
+      }
+    }
+    await db
+      .prepare("INSERT INTO user_prefs (user_id, primary_lang, updated_at) VALUES ('33', 'Chinese', unixepoch())")
+      .run();
+
+    // /pick opens multi-select menu
+    expect((await invoke(2, { type: 1, name: "pick" })).status).toBe(200);
+    await expect.poll(() => sent, { timeout: 5000 }).toBeDefined();
+    expect(sent.components[0].components[0].custom_id).toBe("pick_msgs");
+    expect(sent.components[0].components[0].max_values).toBe(2);
+
+    // Selecting both messages translates them in 1 batch call and updates in place
+    const pickRes = await invoke(3, { custom_id: "pick_msgs", values: ["301", "302"] });
+    expect(await pickRes.json()).toEqual({ type: 6 });
+    await expect.poll(() => sent, { timeout: 5000 }).toBeDefined();
+    expect(sent.content).toContain("**Alice**: 等等真的吗？");
+    expect(sent.content).toContain("**Carlos** *(↩ Alice)*: 真的笑死");
+    expect(await db.prepare("SELECT used FROM guild_usage").first("used")).toBe(1);
+  } finally {
+    await mf.dispose();
+  }
+}, 15000);
