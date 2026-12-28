@@ -1563,6 +1563,22 @@ describe("quick translate panel (/panel) and auto-sticky bar (/sticky + cron)", 
     expect(deniedJson.data.flags).toBe(64);
     expect(deniedJson.data.content).toContain("管理员");
 
+    // Non-admin bot maintainer in BOT_OWNER_IDS is allowed to run /panel
+    const ownerRes = await worker.fetch(
+      post({
+        ...regularMember,
+        app_permissions: adminWithoutSend.app_permissions,
+        type: 2,
+        data: { type: 1, name: "panel" },
+      }),
+      { ...withBot, BOT_OWNER_IDS: "999,33" },
+      makeCtx().ctx,
+    );
+    const ownerJson = await ownerRes.json<any>();
+    expect(ownerJson.type).toBe(4);
+    expect(ownerJson.data.flags).toBeUndefined();
+    expect(ownerJson.data.components[0].components[0].custom_id).toBe("panel_recent:10");
+
     // Admin when bot lacks Send Messages gets a public interaction response with 4 buttons
     const fallback = await worker.fetch(
       post({ ...adminWithoutSend, type: 2, data: { type: 1, name: "panel" } }),

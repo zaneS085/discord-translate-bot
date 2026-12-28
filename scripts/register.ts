@@ -82,15 +82,15 @@ const commands = [
   {
     name: "panel",
     type: 1,
-    description: "Post a quick-translate button panel in this channel (admins/mods)",
-    default_member_permissions: "16",
+    description: "Post a quick-translate button panel in this channel (admins/maintainers)",
+    default_member_permissions: null,
     ...scope,
   },
   {
     name: "sticky",
     type: 1,
     description: "Toggle an auto-sticky quick-translate bar at the bottom of this channel",
-    default_member_permissions: "16",
+    default_member_permissions: null,
     options: [
       {
         name: "action",

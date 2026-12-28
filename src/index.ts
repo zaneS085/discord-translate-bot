@@ -70,6 +70,7 @@ import { handleHavenRequest } from "./haven";
 
 export interface Env extends Storage, HistoryConfig {
   DISCORD_PUBLIC_KEY: string;
+  BOT_OWNER_IDS?: string;
   HAVEN_BRIDGE_SECRET?: string;
   GEMINI_DECISION_API_KEY?: string;
   GEMINI_API_KEY?: string;
@@ -320,8 +321,8 @@ export default {
       data.type === CMD_CHAT_INPUT &&
       data.name === "panel"
     ) {
-      if (!canManagePanel(interaction)) {
-        return notice("⚠️ 只有服务器管理员或频道管理员可以发送快捷翻译面板。");
+      if (!canManagePanel(interaction, env.BOT_OWNER_IDS)) {
+        return notice("⚠️ 只有服务器管理员或 Bot 维护者可以发送快捷翻译面板。");
       }
       if (!canSendMessages(interaction, env)) {
         return jsonResponse({
@@ -335,8 +336,8 @@ export default {
       data.type === CMD_CHAT_INPUT &&
       data.name === "sticky"
     ) {
-      if (!canManagePanel(interaction)) {
-        return notice("⚠️ 只有服务器管理员或频道管理员可以开关底部快捷翻译条。");
+      if (!canManagePanel(interaction, env.BOT_OWNER_IDS)) {
+        return notice("⚠️ 只有服务器管理员或 Bot 维护者可以开关底部快捷翻译条。");
       }
       const options: { name: string; value: string }[] = data.options ?? [];
       const raw = (options.find((o) => o.name === "action")?.value ?? "status").toLowerCase();

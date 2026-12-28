@@ -47,8 +47,15 @@ function canRead(bits?: string) {
   return !!bits && /^\d+$/.test(bits) && (BigInt(bits) & REQUIRED) === REQUIRED;
 }
 
-/** Whether the caller has moderator/admin permissions to manage panels and sticky bars. */
-export function canManagePanel(i: GuildInteraction): boolean {
+/** Whether the caller is a configured bot maintainer or a server moderator/admin. */
+export function canManagePanel(i: GuildInteraction, ownerIds?: string): boolean {
+  if (ownerIds) {
+    const allowed = ownerIds
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowed.includes(i.member.user.id)) return true;
+  }
   const bits = i.member.permissions;
   return !!bits && /^\d+$/.test(bits) && (BigInt(bits) & MANAGE_PANEL_MASK) !== 0n;
 }
