@@ -323,7 +323,9 @@ export async function fetchLatestChannelMessage(
   };
 }
 
-/** Post a non-mentioning bot message (e.g. quick panel or sticky bar) to a channel. */
+const SUPPRESS_NOTIFICATIONS = 1 << 12; // Discord silent message flag (4096)
+
+/** Post a silent, non-mentioning bot message (e.g. quick panel or sticky bar) to a channel. */
 export async function postChannelMessage(
   channelId: string,
   token: string,
@@ -332,6 +334,7 @@ export async function postChannelMessage(
 ): Promise<{ status: number; id?: string }> {
   const payload: Record<string, unknown> = {
     content: body.content,
+    flags: SUPPRESS_NOTIFICATIONS,
     allowed_mentions: { parse: [] },
   };
   if (body.components) payload.components = body.components;

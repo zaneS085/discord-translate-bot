@@ -327,7 +327,11 @@ export default {
       if (!canSendMessages(interaction, env)) {
         return jsonResponse({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-          data: { ...panelMessageBody(), allowed_mentions: { parse: [] } },
+          data: {
+            ...panelMessageBody(),
+            flags: 1 << 12, // SUPPRESS_NOTIFICATIONS (silent message)
+            allowed_mentions: { parse: [] },
+          },
         });
       }
       job = { kind: "panel_post" };

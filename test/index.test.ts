@@ -1592,10 +1592,10 @@ describe("quick translate panel (/panel) and auto-sticky bar (/sticky + cron)", 
     );
     const ownerJson = await ownerRes.json<any>();
     expect(ownerJson.type).toBe(4);
-    expect(ownerJson.data.flags).toBeUndefined();
+    expect(ownerJson.data.flags).toBe(4096);
     expect(ownerJson.data.components[0].components[0].custom_id).toBe("panel_recent:10");
 
-    // Admin when bot lacks Send Messages gets a public interaction response with 4 buttons
+    // Admin when bot lacks Send Messages gets a silent public interaction response with 4 buttons
     const fallback = await worker.fetch(
       post({ ...adminWithoutSend, type: 2, data: { type: 1, name: "panel" } }),
       withBot,
@@ -1603,7 +1603,7 @@ describe("quick translate panel (/panel) and auto-sticky bar (/sticky + cron)", 
     );
     const fbJson = await fallback.json<any>();
     expect(fbJson.type).toBe(4);
-    expect(fbJson.data.flags).toBeUndefined();
+    expect(fbJson.data.flags).toBe(4096);
     expect(fbJson.data.components[0].components.map((b: any) => b.custom_id)).toEqual([
       "panel_recent:10",
       "panel_pick",
@@ -1632,6 +1632,7 @@ describe("quick translate panel (/panel) and auto-sticky bar (/sticky + cron)", 
     expect(await res.json()).toEqual({ type: 5, data: { flags: 64 } });
     await ctx.settle();
     expect(postedBodies).toHaveLength(1);
+    expect(postedBodies[0].flags).toBe(4096);
     expect(postedBodies[0].components[0].components[0].custom_id).toBe("panel_recent:10");
     expect(patches[0].content).toContain("已在本频道发送快捷翻译面板");
   });
@@ -1784,6 +1785,7 @@ describe("quick translate panel (/panel) and auto-sticky bar (/sticky + cron)", 
     );
     await ctxOn.settle();
     expect(posted).toHaveLength(1);
+    expect(posted[0].flags).toBe(4096);
     expect(posted[0].components[0].components[0].custom_id).toBe("panel_recent:5");
     expect((await readStickyChannel(env.DB, "22"))?.message_id).toBe("801");
 
