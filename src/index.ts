@@ -954,7 +954,7 @@ function buildDraftModal() {
             style: 2,
             required: true,
             max_length: 2000,
-            placeholder: "输入你想说的话，Bot 会帮你翻译好（仅你自己可见）",
+            placeholder: "输入你想说的话，Bot 会帮你翻译好",
           },
         },
         {
@@ -983,7 +983,7 @@ function quickActionRow(recentCount: number, compact: boolean) {
         type: C_BUTTON,
         style: 1,
         label: compact
-          ? `🌐 翻译上面 ${recentCount} 条 / Recent ${recentCount}`
+          ? `🌐 最近 ${recentCount} 条 / Recent ${recentCount}`
           : `🌐 翻译最近 ${recentCount} 条 / Recent ${recentCount}`,
         custom_id: `${PANEL_RECENT_BUTTON}:${recentCount}`,
       },
@@ -996,7 +996,7 @@ function quickActionRow(recentCount: number, compact: boolean) {
       {
         type: C_BUTTON,
         style: 2,
-        label: compact ? "✍️ 翻译草稿 / Draft" : "✍️ 翻译我要发的话 / Draft",
+        label: compact ? "✍️ 草稿 / Draft" : "✍️ 翻译我要发的话 / Draft",
         custom_id: PANEL_DRAFT_BUTTON,
       },
       {
@@ -1012,8 +1012,7 @@ function quickActionRow(recentCount: number, compact: boolean) {
 function panelMessageBody(): MessageBody {
   return {
     content:
-      "🌐 **快捷翻译面板 · Quick Translate**\n" +
-      "无需右键，点下方按钮即可翻译（译文**仅你自己可见** / Replies are visible **only to you**）：\n" +
+      "🌐 **翻译 / Translate**\n" +
       `• **翻译最近 ${DEFAULT_RECENT_COUNT} 条** — 一键看懂频道最新对话\n` +
       "• **自选消息** — 勾选 1～10 条想看的消息一起翻\n" +
       "• **翻译我要发的话** — 输入母语，快速翻成外语发出去\n" +
@@ -1025,7 +1024,7 @@ function panelMessageBody(): MessageBody {
 
 function stickyMessageBody(): MessageBody {
   return {
-    content: "🌐 **需要翻译？点下方按钮（仅你自己可见 · Private to you）**",
+    content: "翻译 / Translate",
     components: [quickActionRow(DEFAULT_NEXT_COUNT, true)],
   };
 }
