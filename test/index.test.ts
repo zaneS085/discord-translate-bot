@@ -1457,7 +1457,23 @@ describe("batch, multi-select, image, forward, and explain features", () => {
     await ctx1.settle();
     expect(patches[0].content).toContain("**alice**: 等等真的吗？");
     expect(patches[0].content).toContain("**Carlos** *(↩ alice)*: 真的笑死");
-    expect(patches[0].components[0].components[0].custom_id).toBe("recent_before:201:5");
+    const recentBtns = patches[0].components[0].components.map((b: any) => b.custom_id);
+    expect(recentBtns[0]).toBe("recent_before:201:5");
+    expect(recentBtns[1]).toMatch(/^explain:/);
+    expect(recentBtns[2]).toMatch(/^open_reply:/);
+
+    // Clicking 💡 Explain on a batch /recent result explains the slang in that batch
+    const batchExplainId = recentBtns[1];
+    patches.length = 0;
+    const ctx1b = makeCtx();
+    await worker.fetch(
+      post({ ...permInteraction, type: 3, data: { custom_id: batchExplainId } }),
+      withBot,
+      ctx1b.ctx,
+    );
+    await ctx1b.settle();
+    expect(patches[0].content).toContain("💡");
+    expect(patches[0].content).toContain("真的");
 
     // 2) /pick shows multi-select menu (min_values=1, max_values=2)
     patches.length = 0;

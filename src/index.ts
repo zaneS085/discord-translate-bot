@@ -567,12 +567,26 @@ async function produce(env: Env, i: GuildInteraction, job: Job, end: number): Pr
       return { content: empty, ...(job.kind === "pick_run" && { components: [] }) };
     }
     const content = await runBatchTranslation(messages, langs.primary, cfg);
+    const originalBatch = messages
+      .map((m) => `${displayAuthor(m.msg)}: ${m.text}`)
+      .join("\n")
+      .slice(0, MAX_INPUT);
+    let uuid: string | undefined;
+    try {
+      const ms = remaining(end - 3000, 1000);
+      uuid = await bounded(
+        saveReply(env, i, { original: originalBatch, translation: content }),
+        ms,
+      );
+    } catch {
+      console.warn("Could not save batch reply/explain context");
+    }
     const footer =
       job.kind === "recent"
-        ? recentFooterRow(messages[0].id, job.count)
+        ? recentFooterRow(messages[0].id, job.count, uuid)
         : job.kind === "next"
-          ? nextFooterRow(messages[messages.length - 1].id, job.count)
-          : langFooterRow();
+          ? nextFooterRow(messages[messages.length - 1].id, job.count, uuid)
+          : batchFooterRow(uuid);
     return { content, components: [footer] };
   }
 
@@ -803,7 +817,25 @@ function replyButtonRow(key: string, nextMessageId?: string) {
   return { type: C_ACTION_ROW, components };
 }
 
-function recentFooterRow(oldestId: string, count: number) {
+function batchActionButtons(uuid?: string) {
+  if (!uuid) return [];
+  return [
+    {
+      type: C_BUTTON,
+      style: 2,
+      label: "💡 Explain",
+      custom_id: `${EXPLAIN_BUTTON}:${uuid}`,
+    },
+    {
+      type: C_BUTTON,
+      style: 2,
+      label: "✍️ Reply",
+      custom_id: `${REPLY_BUTTON}:${uuid}`,
+    },
+  ];
+}
+
+function recentFooterRow(oldestId: string, count: number, uuid?: string) {
   return {
     type: C_ACTION_ROW,
     components: [
@@ -813,6 +845,7 @@ function recentFooterRow(oldestId: string, count: number) {
         label: `⬆️ Earlier ${count}`,
         custom_id: `${RECENT_MORE_BUTTON}:${oldestId}:${count}`,
       },
+      ...batchActionButtons(uuid),
       {
         type: C_BUTTON,
         style: 2,
@@ -823,7 +856,7 @@ function recentFooterRow(oldestId: string, count: number) {
   };
 }
 
-function nextFooterRow(newestId: string, count: number) {
+function nextFooterRow(newestId: string, count: number, uuid?: string) {
   return {
     type: C_ACTION_ROW,
     components: [
@@ -833,6 +866,7 @@ function nextFooterRow(newestId: string, count: number) {
         label: `⬇️ Next ${count}`,
         custom_id: `${NEXT_BUTTON}:${newestId}`,
       },
+      ...batchActionButtons(uuid),
       {
         type: C_BUTTON,
         style: 2,
@@ -843,10 +877,11 @@ function nextFooterRow(newestId: string, count: number) {
   };
 }
 
-function langFooterRow() {
+function batchFooterRow(uuid?: string) {
   return {
     type: C_ACTION_ROW,
     components: [
+      ...batchActionButtons(uuid),
       {
         type: C_BUTTON,
         style: 2,
